@@ -221,15 +221,61 @@ fn collect_text_info(tb: &Textbox) -> Option<WordArtTextInfo> {
     Some(info)
 }
 
-/// WordArt drawn as glyph outlines carries no text: draw its text again in
-/// rendering mode 3 (neither filled nor stroked) from `(x, top)`, for screen
-/// readers, search and copy.
-pub(super) fn invisible_text(
+/// Where one character of WordArt was drawn: the text matrix that puts its
+/// glyph, set at the run's font size, over the drawn outline.
+#[derive(Clone, Copy)]
+pub(super) struct PlacedChar {
+    ch: char,
+    matrix: [f32; 6],
+}
+
+impl PlacedChar {
+    /// The character whose advance runs from `start` to `end` on the drawn
+    /// baseline and whose em reaches from there to `em_top`, the point drawn
+    /// one em over the middle of the advance. None when that is no area.
+    fn new(
+        ch: char,
+        (advance, font_size): (f64, f64),
+        start: (f64, f64),
+        end: (f64, f64),
+        em_top: (f64, f64),
+    ) -> Option<Self> {
+        if advance <= 0.0 || font_size <= 0.0 {
+            return None;
+        }
+        let mid = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
+        let matrix = [
+            (end.0 - start.0) / advance,
+            (end.1 - start.1) / advance,
+            (em_top.0 - mid.0) / font_size,
+            (em_top.1 - mid.1) / font_size,
+            start.0,
+            start.1,
+        ]
+        .map(|v| v as f32);
+        let area = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+        (matrix.iter().all(|v| v.is_finite()) && area.abs() > 1e-6).then_some(Self { ch, matrix })
+    }
+}
+
+/// Where a WordArt box's text went.
+pub(super) enum WordArtText {
+    /// Drawn as glyph outlines, each character here.
+    Outlined(Vec<PlacedChar>),
+    /// Not drawn yet: an envelope with straight, level edges only stretches the
+    /// text, so it is set as text from its first character's place on.
+    Stretched(PlacedChar),
+}
+
+/// Write the text of a WordArt box that `render_wordart` handled: stretched
+/// text as such, and over outlines, which carry no text, each character again
+/// in rendering mode 3 (neither filled nor stroked). It lies where the letters
+/// are drawn, for screen readers, search, copy and redaction.
+pub(super) fn write_text(
     tb: &Textbox,
     content: &mut Content,
     seen_fonts: &HashMap<String, FontEntry>,
-    x: f32,
-    top: f32,
+    text: &WordArtText,
 ) {
     let Some(info) = collect_text_info(tb) else {
         return;
@@ -238,13 +284,35 @@ pub(super) fn invisible_text(
         return;
     };
     content.save_state();
-    content
-        .begin_text()
-        .set_font(Name(entry.pdf_name.as_bytes()), info.font_size)
-        .set_text_rendering_mode(TextRenderingMode::Invisible)
-        .next_line(x, top - info.font_size)
-        .show(Str(&entry.encode(&info.total_text)))
-        .end_text();
+    match text {
+        WordArtText::Outlined(placed) => {
+            content
+                .begin_text()
+                .set_font(Name(entry.pdf_name.as_bytes()), info.font_size)
+                .set_text_rendering_mode(TextRenderingMode::Invisible);
+            for c in placed {
+                content
+                    .set_text_matrix(c.matrix)
+                    .show(Str(&entry.encode(c.ch.encode_utf8(&mut [0; 4]))));
+            }
+        }
+        WordArtText::Stretched(first) => {
+            fill_color_or_black(content, resolve_fill_color(&info.fill, info.text_color));
+            content.begin_text();
+            match (&info.outline, &info.fill) {
+                (Some(outline), fill) => apply_text_outline(content, outline, fill.as_ref()),
+                (None, Some(TextFill::NoFill)) => {
+                    content.set_text_rendering_mode(TextRenderingMode::Invisible);
+                }
+                _ => {}
+            }
+            content
+                .set_font(Name(entry.pdf_name.as_bytes()), info.font_size)
+                .set_text_matrix(first.matrix)
+                .show(Str(&entry.encode(&info.total_text)));
+        }
+    }
+    content.end_text();
     content.restore_state();
 }
 
@@ -418,6 +486,12 @@ impl SampledBoundary {
         y0 + t * (y1 - y0)
     }
 
+    /// Whether the boundary is one level line.
+    fn is_level(&self) -> bool {
+        let y = self.points.first().map_or(0.0, |p| p.1);
+        self.points.iter().all(|p| (p.1 - y).abs() < 1e-3)
+    }
+
     fn max_y(&self) -> f64 {
         self.points
             .iter()
@@ -507,10 +581,12 @@ pub(super) struct WarpPaint<'a> {
     pub alpha_states: Option<&'a mut HashSet<u8>>,
 }
 
-/// Draw a text-warp preset's text as glyph outlines: through the envelope for
+/// Draw a text-warp preset's text as glyph outlines (`write_text` adds the
+/// text itself): through the envelope for
 /// two-boundary presets and, given `on_path` (the box's left, top and inner
-/// width), along the path for arch and circle presets. Returns false (having
-/// drawn nothing) when the text is to be laid out flat instead.
+/// width), along the path for arch and circle presets. Returns where the text
+/// went, or None (having drawn nothing) when the text is to be laid
+/// out flat instead.
 pub(super) fn render_wordart(
     tb: &Textbox,
     content: &mut Content,
@@ -518,15 +594,21 @@ pub(super) fn render_wordart(
     rect: WarpRect,
     paint: WarpPaint,
     on_path: Option<(f32, f32, f32)>,
-) -> bool {
-    let Some((info, font_data, face_index)) = prepare(tb, seen_fonts) else {
-        return false;
-    };
-    let Some(face) = ttf_parser::Face::parse(&font_data, face_index).ok() else {
-        return false;
-    };
-    render_warped(tb, &info, &face, content, rect, paint)
-        || on_path.is_some_and(|(x, top, w)| render_on_path(tb, &info, &face, content, x, top, w))
+) -> Option<WordArtText> {
+    let (info, font_data, face_index) = prepare(tb, seen_fonts)?;
+    let face = ttf_parser::Face::parse(&font_data, face_index).ok()?;
+    // The PDF has the outlines' own face to set the text in.
+    let as_text = seen_fonts.get(&info.font_key).is_some_and(|e| {
+        e.font_source.is_some()
+            && info
+                .total_text
+                .chars()
+                .all(|c| e.char_to_gid.as_ref().is_some_and(|m| m.contains_key(&c)))
+    });
+    render_warped(tb, &info, &face, content, rect, paint, as_text).or_else(|| {
+        let (x, top, w) = on_path?;
+        render_on_path(tb, &info, &face, content, x, top, w)
+    })
 }
 
 /// The ink box of `char_advances` set on one baseline from x = 0, in points
@@ -566,10 +648,9 @@ fn render_warped(
     content: &mut Content,
     rect: WarpRect,
     paint: WarpPaint,
-) -> bool {
-    let Some(warp) = &tb.text_warp else {
-        return false;
-    };
+    as_text: bool,
+) -> Option<WordArtText> {
+    let warp = tb.text_warp.as_ref()?;
 
     let units_per_em = face.units_per_em() as f64;
     let scale = info.font_size as f64 / units_per_em;
@@ -590,9 +671,7 @@ fn render_warped(
             [0.0, descender, total_advance.max(1.0), text_h],
         )
     } else {
-        let Some(ink) = ink_box(face, &char_advances, scale) else {
-            return false;
-        };
+        let ink = ink_box(face, &char_advances, scale)?;
         let w = if tb.no_text_wrap {
             total_advance
         } else {
@@ -604,7 +683,7 @@ fn render_warped(
     let Some((top_boundary, bottom_boundary)) =
         evaluate_warp_boundaries(&warp.preset, &warp.adjustments, env_w, env_h)
     else {
-        return false;
+        return None;
     };
 
     // An unwrapped box that fits its text shrinks to it from where its
@@ -620,19 +699,46 @@ fn render_warped(
     // so boundary y=0 is bottom of envelope, y=boundary_h is top.
     let env_bottom = rect.top as f64 - top_boundary.max_y();
 
+    // Where a point of the text set on one line from the origin is drawn.
+    let warp = |x: f64, y: f64| {
+        let (u, v) = ((x - u0) / u_span, (y - v0) / v_span);
+        let (wx, wy) = warp_point(u, v, env_w, &top_boundary, &bottom_boundary);
+        (env_x + wx, env_bottom + wy)
+    };
     let emit = |content: &mut Content| {
         emit_all_glyphs(
             face,
             &char_advances,
             content,
             |cursor_x, gx_font, gy_font| {
-                let u = (cursor_x + gx_font * scale - u0) / u_span;
-                let v = (gy_font * scale - v0) / v_span;
-                let (wx, wy) = warp_point(u, v, env_w, &top_boundary, &bottom_boundary);
-                ((env_x + wx) as f32, (env_bottom + wy) as f32)
+                let (x, y) = warp(cursor_x + gx_font * scale, gy_font * scale);
+                (x as f32, y as f32)
             },
         );
     };
+    let em = info.font_size as f64;
+    let mut cursor_x = 0.0;
+    let placed = char_advances
+        .iter()
+        .filter_map(|&(ch, advance)| {
+            let (x0, x1) = (cursor_x, cursor_x + advance);
+            cursor_x = x1;
+            let top = warp((x0 + x1) / 2.0, em);
+            PlacedChar::new(ch, (advance, em), warp(x0, 0.0), warp(x1, 0.0), top)
+        })
+        .collect::<Vec<_>>();
+    // Text a viewer can select is text a redaction can take out, where an
+    // outline would stay behind its box. Shadows and gradients paint outlines.
+    if as_text
+        && top_boundary.is_level()
+        && bottom_boundary.is_level()
+        && find_text_shadow(tb).is_none()
+        && !matches!(info.fill, Some(TextFill::Gradient { .. }))
+        && let Some(&first) = placed.first()
+        && char_advances.first().is_some_and(|&(ch, _)| ch == first.ch)
+    {
+        return Some(WordArtText::Stretched(first));
+    }
 
     content.save_state();
 
@@ -722,7 +828,7 @@ fn render_warped(
     }
 
     content.restore_state();
-    true
+    Some(WordArtText::Outlined(placed))
 }
 
 // ---------------------------------------------------------------------------
@@ -835,7 +941,7 @@ impl ArcLengthPath {
 }
 
 /// Render text along a single path (for arch/circle presets).
-/// Returns true if rendering succeeded.
+/// Returns where the text went, or None if it drew nothing.
 fn render_on_path(
     tb: &Textbox,
     info: &WordArtTextInfo,
@@ -844,10 +950,8 @@ fn render_on_path(
     tb_x: f32,
     tb_y_top: f32,
     content_w: f32,
-) -> bool {
-    let Some(warp) = &tb.text_warp else {
-        return false;
-    };
+) -> Option<WordArtText> {
+    let warp = tb.text_warp.as_ref()?;
 
     let units_per_em = face.units_per_em() as f64;
     let scale = info.font_size as f64 / units_per_em;
@@ -855,19 +959,17 @@ fn render_on_path(
     let char_advances = compute_char_advances(face, &info.total_text, scale);
     let total_advance: f64 = char_advances.iter().map(|(_, a)| a).sum();
 
-    let Some(def) = geometry::text_warp_definitions::lookup_text_warp(&warp.preset) else {
-        return false;
-    };
+    let def = geometry::text_warp_definitions::lookup_text_warp(&warp.preset)?;
     let boundary_w = total_advance;
     let boundary_h = tb.height_pt as f64;
     let shape = geometry::evaluate_def(def, boundary_w, boundary_h, &warp.adjustments);
     if shape.paths.is_empty() {
-        return false;
+        return None;
     }
     let arc_path = ArcLengthPath::from_commands(&shape.paths[0].commands);
     let total_arc = arc_path.total_length();
     if total_arc < 1.0 {
-        return false;
+        return None;
     }
 
     let fill_color = resolve_fill_color(&info.fill, info.text_color);
@@ -879,41 +981,53 @@ fn render_on_path(
     let x_offset = (content_w as f64 - boundary_w) / 2.0;
     let path_anchor = info.font_size as f64 / 2.0;
 
+    // Where a point of the character with `advance` that starts `cursor_s`
+    // along the path is drawn, from its origin.
+    let on_path = |cursor_s: f64, advance: f64| {
+        let char_center_s = cursor_s + advance / 2.0;
+        let (cx, cy) = arc_path.position_at(char_center_s);
+        let (sin_a, cos_a) = arc_path.tangent_at(char_center_s).sin_cos();
+        move |x: f64, y: f64| {
+            let (lx, ly) = (x - advance / 2.0, y - path_anchor);
+            let rx = lx * cos_a - ly * sin_a;
+            let ry = lx * sin_a + ly * cos_a;
+            (
+                tb_x as f64 + x_offset + cx + rx,
+                tb_y_top as f64 - boundary_h + cy + ry,
+            )
+        }
+    };
     let emit_on_path = |content: &mut Content| {
         let mut cursor_s = start_s;
         for &(ch, advance) in &char_advances {
-            let Some(glyph) = extract_glyph_path(face, ch) else {
-                cursor_s += advance;
-                continue;
-            };
-
-            let char_center_s = cursor_s + advance / 2.0;
-            let (cx, cy) = arc_path.position_at(char_center_s);
-            let angle = arc_path.tangent_at(char_center_s);
-            let cos_a = angle.cos();
-            let sin_a = angle.sin();
-
-            let transform_pt = |gx_font: f64, gy_font: f64| -> (f32, f32) {
-                let lx = gx_font * scale - advance / 2.0;
-                let ly = gy_font * scale - path_anchor;
-                let rx = lx * cos_a - ly * sin_a;
-                let ry = lx * sin_a + ly * cos_a;
-                let pdf_x = (tb_x as f64 + x_offset + cx + rx) as f32;
-                let pdf_y = (tb_y_top as f64 - boundary_h + cy + ry) as f32;
-                (pdf_x, pdf_y)
-            };
-
-            emit_glyph_commands(&glyph, content, transform_pt);
+            if let Some(glyph) = extract_glyph_path(face, ch) {
+                let at = on_path(cursor_s, advance);
+                emit_glyph_commands(&glyph, content, |gx, gy| {
+                    let (x, y) = at(gx * scale, gy * scale);
+                    (x as f32, y as f32)
+                });
+            }
             cursor_s += advance;
         }
     };
+    let em = info.font_size as f64;
+    let mut cursor_s = start_s;
+    let placed = char_advances
+        .iter()
+        .filter_map(|&(ch, advance)| {
+            let at = on_path(cursor_s, advance);
+            cursor_s += advance;
+            let top = at(advance / 2.0, em);
+            PlacedChar::new(ch, (advance, em), at(0.0, 0.0), at(advance, 0.0), top)
+        })
+        .collect();
 
     emit_on_path(content);
 
     fill_and_stroke_glyphs(content, &info.outline, &info.fill, emit_on_path);
 
     content.restore_state();
-    true
+    Some(WordArtText::Outlined(placed))
 }
 
 // ---------------------------------------------------------------------------

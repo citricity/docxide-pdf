@@ -2211,12 +2211,12 @@ fn render_hf_textbox(
     let hf_table = |t| super::table::TextboxTable::layout(t, content_w, ctx, Some(sub));
 
     // WordArt (a header watermark) draws its glyphs as warped
-    // outlines, as the body path does.
+    // outlines, as the body path does, with the text itself.
     if tb
         .text_warp
         .as_ref()
         .is_some_and(|w| w.preset != "textNoShape")
-        && super::wordart::render_wordart(
+        && let Some(text) = super::wordart::render_wordart(
             tb,
             content,
             ctx.fonts,
@@ -2238,6 +2238,7 @@ fn render_hf_textbox(
             None,
         )
     {
+        super::wordart::write_text(tb, content, ctx.fonts, &text);
         if rotated {
             content.restore_state();
         }
@@ -2569,6 +2570,66 @@ mod tests {
         let mut out = Vec::new();
         collect(&display.pages[0].items, &mut out);
         out
+    }
+
+    /// The larger text runs of the page under `header`: its WordArt's.
+    fn header_wordart_runs(header: &str) -> Vec<crate::display::TextRun> {
+        use crate::display::Item;
+        let parts = parts_under_header(header, "<w:p><w:r><w:t>Body</w:t></w:r></w:p>");
+        let mut doc = crate::docx::parse_parts(&parts);
+        let recording = super::super::canvas::Recording::start();
+        super::super::render(&mut doc, &crate::ConvertOptions::default()).unwrap();
+        let display = recording.finish().unwrap();
+        fn collect(items: &[Item], out: &mut Vec<crate::display::TextRun>) {
+            for item in items {
+                match item {
+                    Item::Group(items) => collect(items, out),
+                    Item::Text(run) if run.size * run.matrix[3] > 20.0 => out.push(run.clone()),
+                    _ => {}
+                }
+            }
+        }
+        let mut runs = Vec::new();
+        collect(&display.pages[0].items, &mut runs);
+        runs
+    }
+
+    fn run_text(run: &crate::display::TextRun) -> String {
+        run.glyphs.iter().map(|g| g.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_watermark_is_text_stretched_over_its_box() {
+        let runs = header_wordart_runs(
+            r##"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:300pt;height:60pt" fillcolor="silver" stroked="f"><v:textpath style="font-family:&quot;Arial&quot;;font-size:1pt" string="Pen hallow"/></v:shape></w:pict></w:r></w:p>"##,
+        );
+        let [run] = runs.as_slice() else {
+            panic!("one run, not {}", runs.len());
+        };
+        assert_eq!(run_text(run), "Pen hallow");
+        assert_eq!(run.mode, crate::display::TextMode::Fill);
+        // One point of text is as wide as its share of the 300pt box.
+        let [a, b, c, d, x, _] = run.matrix;
+        assert!(a > 40.0 && d > 40.0 && b == 0.0 && c.abs() < 1e-3);
+        assert!((x - 72.0).abs() < 0.01, "from the box's left edge: {x}");
+    }
+
+    #[test]
+    fn bent_wordart_has_each_letter_as_invisible_text_on_its_outline() {
+        let runs = header_wordart_runs(
+            r#"<w:p><w:r><w:drawing><wp:anchor behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1" simplePos="0" relativeHeight="2"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="3810000" cy="762000"/><wp:wrapNone/><wp:docPr id="1" name="a"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3810000" cy="762000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:rPr><w:sz w:val="72"/></w:rPr><w:t>Penhallow</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"><a:prstTxWarp prst="textWave1"><a:avLst/></a:prstTxWarp></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#,
+        );
+        let letters: Vec<String> = runs.iter().map(run_text).collect();
+        assert_eq!(letters.concat(), "Penhallow");
+        assert_eq!(runs.len(), 9, "each letter has its own place");
+        for (run, next) in runs.iter().zip(&runs[1..]) {
+            assert_eq!(run.mode, crate::display::TextMode::Invisible);
+            assert!(run.matrix[4] < next.matrix[4], "from left to right");
+        }
+        let ys: Vec<f32> = runs.iter().map(|r| r.matrix[5]).collect();
+        let spread = ys.iter().cloned().fold(f32::MIN, f32::max)
+            - ys.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread > 3.0, "the baseline waves: {ys:?}");
     }
 
     /// A document whose header is `header` (the content of a w:hdr), 36pt

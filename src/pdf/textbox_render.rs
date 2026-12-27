@@ -844,7 +844,7 @@ pub(super) fn render_single_textbox(
         h: inner_h,
     };
     if warped
-        && wordart::render_wordart(
+        && let Some(text) = wordart::render_wordart(
             tb,
             content,
             ctx.fonts,
@@ -856,12 +856,11 @@ pub(super) fn render_single_textbox(
             Some((tb_x, tb_y_top, align_w)),
         )
     {
-        // The outlines stay artifacts; the text reads as one P (Word:
+        // Outlines stay artifacts; the text reads as one P (Word:
         // Sect > P with the text).
         let p = tags.add(sect, StructType::P);
         tags.begin(content, page, p);
-        let (x, top) = (tb_x + tb.margin_left, tb_y_top - tb.margin_top);
-        wordart::invisible_text(tb, content, ctx.fonts, x, top);
+        wordart::write_text(tb, content, ctx.fonts, &text);
         Tags::end(content);
         if needs_clip {
             content.restore_state();
