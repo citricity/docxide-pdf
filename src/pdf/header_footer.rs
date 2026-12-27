@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use super::bands::lifted_frame;
 use super::canvas::Content;
 
 use crate::model::{
@@ -699,6 +700,8 @@ fn measure_header_height(
             }
             // A floating table takes no room in the header's flow
             Block::Table(table) if table.position.is_some() => {}
+            // Nor does one in a frame.
+            Block::Table(_) if lifted_frame(block).is_some() => {}
             Block::Table(table) => {
                 let content_w = sp.text_width();
                 let (top_band, bottom_band) = if is_header {
@@ -1519,6 +1522,46 @@ pub(super) fn render_header_footer(
     };
     for (bi, block) in hf.blocks.iter().enumerate() {
         match block {
+            // A table in a frame sits there, out of the flow, as in the body.
+            // ponytail: paragraphs sharing its frame start at the frame's top
+            // too; Word's templates leave them empty.
+            Block::Table(table)
+                if table.position.is_none()
+                    && let Some(fp) = lifted_frame(block) =>
+            {
+                let width = if fp.width > 0.0 { fp.width } else { text_width };
+                let col_widths = table::hf_col_widths(table, ctx, width);
+                let height = if fp.height > 0.0 {
+                    fp.height
+                } else {
+                    table::hf_rows_height(table, &col_widths, ctx, Some(&sub))
+                };
+                let x = resolve_h_position(
+                    fp.h_relative_from,
+                    &fp.h_position,
+                    width.into(),
+                    sp,
+                    sp.margin_left,
+                    text_width,
+                    text_width,
+                    sheet,
+                );
+                let mut y =
+                    anchored_frame_top(fp, height, sp).map_or(cursor_y, |t| sp.page_height - t);
+                table::render_header_footer_table(
+                    table,
+                    sp,
+                    ctx,
+                    content,
+                    &mut y,
+                    (x, width),
+                    &sub,
+                    gradient_specs,
+                    change_bars,
+                    links,
+                    is_header,
+                );
+            }
             Block::Table(table) => {
                 if table.position.is_none() {
                     cursor_y -= prev_space_after;
@@ -1529,6 +1572,7 @@ pub(super) fn render_header_footer(
                     ctx,
                     content,
                     &mut cursor_y,
+                    (sp.margin_left, text_width),
                     &sub,
                     gradient_specs,
                     change_bars,
@@ -2631,6 +2675,26 @@ mod tests {
         let y = |text: &str| lines.iter().find(|l| l.0.contains(text)).unwrap().1;
         assert!((y("One") - y("Two") - 12.0).abs() < 0.1, "{lines:?}");
         assert!((y("One") - y("Other")).abs() < 0.1, "{lines:?}");
+    }
+
+    #[test]
+    fn a_header_table_in_a_frame_takes_no_room_in_the_flow() {
+        let table = |frame: &str| {
+            format!(
+                r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="3000"/></w:trPr><w:tc><w:p><w:pPr>{frame}</w:pPr><w:r><w:t>Logo</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>Line</w:t></w:r></w:p>"#
+            )
+        };
+        let y = |frame: &str| {
+            let parts = parts_under_header(&table(frame), "<w:p><w:r><w:t>Body</w:t></w:r></w:p>");
+            let lines = first_page_baselines(&parts);
+            move |text: &str| lines.iter().find(|l| l.0.contains(text)).unwrap().1
+        };
+        let framed = y(
+            r#"<w:framePr w:w="6000" w:h="2750" w:hRule="exact" w:wrap="around" w:vAnchor="page" w:hAnchor="text" w:x="3000" w:y="4000"/>"#,
+        );
+        let flowing = y("");
+        assert!(framed("Line") - flowing("Line") > 140.0);
+        assert!(framed("Logo") < framed("Line") - 100.0);
     }
 
     /// The larger text runs of the page under `header`: its WordArt's.

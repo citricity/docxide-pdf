@@ -2880,13 +2880,15 @@ pub(super) fn render_header_footer_table(
     ctx: &RenderContext,
     content: &mut Content,
     cursor_y: &mut f32,
+    // Left edge and width of the text area, or of the frame it sits in.
+    area: (f32, f32),
     hf_sub: &HfSubstitution,
     gradient_specs: &mut Vec<super::GradientSpec>,
     change_bars: &mut super::layout::ChangeBars,
     links: &mut Vec<LinkAnnotation>,
     is_header: bool,
 ) {
-    let col_widths = hf_col_widths(table, ctx, sp.text_width());
+    let col_widths = hf_col_widths(table, ctx, area.1);
     let row_layouts = compute_row_layouts(table, &col_widths, ctx, Some(hf_sub));
     // A floating table sits at its own position and leaves the header's flow
     // alone (french_sexual: the logo paragraph after it starts at the header top).
@@ -2906,16 +2908,12 @@ pub(super) fn render_header_footer_table(
         (fp.x, &mut float_y)
     } else {
         let total_w: f32 = col_widths.iter().sum();
-        let area = (sp.margin_left, sp.text_width());
         (
             aligned_table_left(table, area, total_w, ctx.compat_mode),
             cursor_y,
         )
     };
-    let edges = (
-        area_origin(table, sp.margin_left),
-        sp.margin_left + sp.text_width(),
-    );
+    let edges = (area_origin(table, area.0), area.0 + area.1);
     let _origin = table_origin(ctx, table, edges, table_left, col_widths.iter().sum());
 
     let merge_spans = compute_merge_spans(table, &row_layouts);
