@@ -140,6 +140,8 @@ const SYMBOL_FALLBACK_FONTS: &[&str] = &[
     "MS Gothic",
     "Noto Sans Symbols 2",
     "DejaVu Sans",
+    // The same face as Debian names it, last for its tall lines.
+    "Noto Sans Symbols2",
 ];
 
 const BAHNSCHRIFT_ASCENT: f32 = 0.9965;
@@ -371,7 +373,15 @@ fn known_font_alias(name: &str) -> Option<&'static str> {
 fn stand_ins(name: &str) -> &'static [&'static str] {
     const SANS: &[&str] = &["Liberation Sans", "Arimo"];
     const JAPANESE: &[&str] = &["Noto Sans CJK JP"];
-    const SIGNS: &[&str] = &["Noto Sans Symbols 2", "DejaVu Sans", "OpenSymbol"];
+    // Word's checkboxes are MS Gothic's ☐ and ☒, which the CJK faces lack.
+    const MS_GOTHIC: &[&str] = &["Noto Sans CJK JP", "DejaVu Sans", "OpenSymbol"];
+    // DejaVu leads: it wins a tie, and its lines are the least tall.
+    const SIGNS: &[&str] = &[
+        "DejaVu Sans",
+        "Noto Sans Symbols 2",
+        "Noto Sans Symbols2",
+        "OpenSymbol",
+    ];
     const STAND_INS: &[(&str, &[&str])] = &[
         ("Arial", SANS),
         ("Times New Roman", &["Liberation Serif", "Tinos"]),
@@ -424,9 +434,9 @@ fn stand_ins(name: &str) -> &'static [&'static str] {
         ),
         ("Trebuchet MS", SANS),
         ("Verdana", &["DejaVu Sans"]),
-        ("MS Gothic", JAPANESE),
-        ("MS PGothic", JAPANESE),
-        ("MS UI Gothic", JAPANESE),
+        ("MS Gothic", MS_GOTHIC),
+        ("MS PGothic", MS_GOTHIC),
+        ("MS UI Gothic", MS_GOTHIC),
         ("Yu Gothic", JAPANESE),
         ("Yu Gothic Light", JAPANESE),
         ("SimSun", &["Noto Serif CJK SC", "Noto Sans CJK SC"]),
@@ -438,6 +448,7 @@ fn stand_ins(name: &str) -> &'static [&'static str] {
             "Symbol",
             &[
                 "Noto Sans Symbols 2",
+                "Noto Sans Symbols2",
                 "Liberation Serif",
                 "DejaVu Sans",
                 "OpenSymbol",
@@ -915,11 +926,13 @@ pub(crate) fn register_font(
             let numbers = OfficeFace::find(name, bold, italic);
             let own_widths = numbers.filter(|&(_, own)| own).map(|(f, _)| f);
             let mut faces = stand_ins(name).to_vec();
-            // No free face has all of a symbol font's: the one with most of
-            // the document's goes first.
+            // No free face has all the signs of these fonts: the one with most
+            // of the document's goes first.
             if faces.contains(&"OpenSymbol") {
-                let symbol = |c| numbers.and_then(|(f, _)| f.symbol(c)).unwrap_or(c);
-                let drawn: FastSet<char> = ctx.used_chars.iter().map(|&c| symbol(c)).collect();
+                let codes = numbers.filter(|(f, _)| !f.symbols.is_empty());
+                let drawn: FastSet<char> = (ctx.used_chars.iter())
+                    .filter_map(|&c| codes.map_or(Some(c), |(f, _)| f.symbol(c)))
+                    .collect();
                 faces.sort_by_cached_key(|f| {
                     std::cmp::Reverse(covered_chars(f, &drawn, ctx.font_index).len())
                 });
