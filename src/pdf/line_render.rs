@@ -2421,7 +2421,7 @@ pub(super) fn render_paragraph_lines(
                         }
                     };
                     let draw_shadow = |content: &mut Content| {
-                        fill_color_or_black(content, Some(sh.color));
+                        fill_color_or_black(content, Some(sh.color_on_paper()));
                         draw_copy(content, sx, sy);
                         if sh.relief {
                             fill_color_or_black(content, None);

@@ -1292,6 +1292,18 @@ pub struct TextShadow {
     pub relief: bool,
 }
 
+impl TextShadow {
+    /// The colour a sharp copy takes to look as dark on white as Word's
+    /// see-through, blurred one.
+    /// ponytail: one flat tint; draw the blur itself when a page needs it.
+    pub fn color_on_paper(&self) -> [u8; 3] {
+        let spread = (2.0 / self.blur_pt.max(2.0)).min(1.0);
+        let ink = (self.alpha * spread).clamp(0.0, 1.0);
+        self.color
+            .map(|c| (255.0 - (255.0 - f32::from(c)) * ink).round() as u8)
+    }
+}
+
 impl Default for TextShadow {
     /// Opaque, sharp and unscaled, anchored at the bottom centre (`algn`'s
     /// default).
