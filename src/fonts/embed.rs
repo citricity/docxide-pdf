@@ -115,7 +115,8 @@ pub(super) fn embed_truetype(
             space_advances_1000.insert(ch, width_1000(em, dash));
             continue;
         }
-        match resolve_glyph(&face, ch) {
+        let drawn = stands_for.and_then(|f| f.symbol(ch)).unwrap_or(ch);
+        match resolve_glyph(&face, drawn) {
             Some(gid) => register!(ch, gid),
             None => {
                 lacking.insert(ch);
@@ -443,7 +444,9 @@ pub(super) fn embed_truetype(
         if ligature_glyph(ch).is_some() {
             continue;
         }
-        let uni = pua_unicode(symbol_code(ch)).unwrap_or(ch);
+        let uni = pua_unicode(symbol_code(ch))
+            .or_else(|| stands_for?.symbol(ch))
+            .unwrap_or(ch);
         cid_unicode
             .entry(new_gid)
             .and_modify(|c| *c = (*c).min(uni))
@@ -1292,9 +1295,21 @@ impl OfficeFace {
     }
 
     fn width_1000(&self, ch: char) -> Option<f32> {
-        let i = super::office_metrics::CHARS.binary_search(&ch).ok()?;
-        let width = self.widths[i];
+        let i = if self.symbols.is_empty() {
+            super::office_metrics::CHARS.binary_search(&ch).ok()?
+        } else {
+            symbol_code(ch).checked_sub(0xF020)? as usize
+        };
+        let width = *self.widths.get(i)?;
         (width > 0).then(|| f32::from(width) * 1000.0 / f32::from(self.units))
+    }
+
+    /// What a text font calls the character a symbol font (Wingdings, Symbol)
+    /// draws for `ch`, itself or in the private use area.
+    pub(super) fn symbol(&self, ch: char) -> Option<char> {
+        let i = symbol_code(ch).checked_sub(0xF020)?;
+        let &drawn = self.symbols.get(i as usize)?;
+        (drawn != ' ').then_some(drawn)
     }
 
     /// Lays `entry`'s lines out as this face's (`compute_line_metrics`).
@@ -1376,6 +1391,21 @@ mod tests {
     const HYPHEN_UNICODE: &[u8] = include_bytes!("testdata/nb-hyphen-unicode.ttf");
     const HYPHEN_NATIVE: &[u8] = include_bytes!("testdata/nb-hyphen-native.ttf");
     const HYPHEN_NONE: &[u8] = include_bytes!("testdata/nb-hyphen-none.ttf");
+
+    #[test]
+    fn symbol_fonts_name_the_characters_they_draw() {
+        let of = |family, ch| {
+            let (face, _) = OfficeFace::find(family, false, false).unwrap();
+            (face.symbol(ch), face.width_1000(ch).map(f32::round))
+        };
+        assert_eq!(of("Symbol", '\u{F0B7}'), (Some('•'), Some(460.0)));
+        assert_eq!(of("Symbol", '·'), of("Symbol", '\u{F0B7}'));
+        assert_eq!(of("Wingdings", 'J').0, Some('☺'));
+        assert_eq!(of("Wingdings", '\u{F0D8}').0, Some('⮚'));
+        assert_eq!(of("Wingdings 2", '\u{F0F8}').0, Some('※'));
+        assert_eq!(of("Symbol", ' ').0, None);
+        assert_eq!(of("Verdana", 'J').0, None);
+    }
 
     #[test]
     fn an_embedded_program_takes_the_advances_given() {

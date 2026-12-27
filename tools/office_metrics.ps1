@@ -9,9 +9,11 @@ $families = "Aptos","Aptos Display","Aptos Narrow","Arial Black","Arial Narrow",
   "Lucida Console","Lucida Sans","Lucida Sans Unicode","Palatino Linotype","Rockwell","Segoe UI","Segoe UI Light",
   "Segoe UI Semibold","Segoe UI Semilight","Tahoma","Trebuchet MS","Tw Cen MT","Verdana",
   "MS Gothic","MS PGothic","MS UI Gothic","MS Mincho","MS PMincho","Yu Gothic","Yu Gothic Light","Yu Mincho","Meiryo","SimSun","NSimSun","SimHei",
-  "Microsoft YaHei","DengXian","Microsoft JhengHei","PMingLiU","MingLiU","Malgun Gothic","Batang","Gulim","Segoe UI Symbol","Segoe UI Emoji"
+  "Microsoft YaHei","DengXian","Microsoft JhengHei","PMingLiU","MingLiU","Malgun Gothic","Batang","Gulim","Segoe UI Symbol","Segoe UI Emoji",
+  "Symbol","Wingdings","Wingdings 2","Wingdings 3","Webdings"
 $chars = @(0x20..0x7E) + @(0xA0..0x17F) + @(0x192,0x218,0x219,0x21A,0x21B,0x2C6,0x2C7) + @(0x2D8..0x2DD) +
-  @(0x386..0x3CE) + @(0x401..0x45F) + @(0x490,0x491) + @(0x2010..0x2015) + @(0x2018..0x2022) + @(0x2026,0x2030,0x2039,0x203A,0x20AC,0x2116,0x2122)
+  @(0x386..0x3CE) + @(0x401..0x45F) + @(0x490,0x491) + @(0x2010..0x2015) + @(0x2018..0x2022) + @(0x2026,0x2030,0x2039,0x203A,0x20AC,0x2116,0x2122) +
+  @(0xF020..0xF0FF)
 $dirs = "C:\Windows\Fonts","$env:LOCALAPPDATA\Microsoft\FontCache\4\CloudFonts","$env:LOCALAPPDATA\Microsoft\Windows\Fonts","C:\Program Files\Microsoft Office\root\VFS\Fonts"
 $seen = @{}; $lines = New-Object System.Collections.Generic.List[string]
 foreach ($f in Get-ChildItem $dirs -Recurse -File -Include *.ttf,*.ttc,*.otf) {

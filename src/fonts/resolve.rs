@@ -371,6 +371,7 @@ fn known_font_alias(name: &str) -> Option<&'static str> {
 fn stand_ins(name: &str) -> &'static [&'static str] {
     const SANS: &[&str] = &["Liberation Sans", "Arimo"];
     const JAPANESE: &[&str] = &["Noto Sans CJK JP"];
+    const SIGNS: &[&str] = &["Noto Sans Symbols 2", "DejaVu Sans", "OpenSymbol"];
     const STAND_INS: &[(&str, &[&str])] = &[
         ("Arial", SANS),
         ("Times New Roman", &["Liberation Serif", "Tinos"]),
@@ -433,6 +434,19 @@ fn stand_ins(name: &str) -> &'static [&'static str] {
         ("Microsoft YaHei", &["Noto Sans CJK SC"]),
         ("Microsoft JhengHei", &["Noto Sans CJK TC"]),
         ("Malgun Gothic", &["Noto Sans CJK KR"]),
+        (
+            "Symbol",
+            &[
+                "Noto Sans Symbols 2",
+                "Liberation Serif",
+                "DejaVu Sans",
+                "OpenSymbol",
+            ],
+        ),
+        ("Wingdings", SIGNS),
+        ("Wingdings 2", SIGNS),
+        ("Wingdings 3", SIGNS),
+        ("Webdings", SIGNS),
     ];
     STAND_INS
         .iter()
@@ -898,7 +912,20 @@ pub(crate) fn register_font(
         face(name, bold, None).or_else(|| {
             let numbers = OfficeFace::find(name, bold, italic);
             let own_widths = numbers.filter(|&(_, own)| own).map(|(f, _)| f);
-            stand_ins(name).iter().find_map(|&stand_in| {
+            let mut faces = stand_ins(name).to_vec();
+            // No free face has all of a symbol font's: the one with most of
+            // the document's goes first.
+            if let Some((face, _)) = numbers.filter(|(f, _)| !f.symbols.is_empty()) {
+                let drawn: FastSet<char> = ctx
+                    .used_chars
+                    .iter()
+                    .filter_map(|&c| face.symbol(c))
+                    .collect();
+                faces.sort_by_cached_key(|f| {
+                    std::cmp::Reverse(covered_chars(f, &drawn, ctx.font_index).len())
+                });
+            }
+            faces.into_iter().find_map(|stand_in| {
                 let m = face(stand_in, bold || is_heavy(name), own_widths)?;
                 log::info!("Font substitution: {name} → stand-in \"{stand_in}\"");
                 office.set(numbers.map(|(f, _)| f));
