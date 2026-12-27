@@ -1327,8 +1327,14 @@ impl OfficeFace {
             )
         } else {
             // Read from the build Word uses, so never a rewritten one
-            // (`latin_box`): Century Gothic 10pt steps 12.26pt, by hhea.
-            self.hhea
+            // (`latin_box`): Century Gothic 10pt steps 12.26pt, by hhea,
+            // but Book Antiqua, whose win box is the taller one, 1.243 em.
+            let (asc, desc, gap) = self.hhea;
+            if !self.east_asian && self.win.0 - self.win.1 > asc - desc + gap {
+                (self.win.0, self.win.1, 0)
+            } else {
+                self.hhea
+            }
         };
         let (line_h, ascent) = line_ratios((asc, desc, gap), units);
         entry.set_line_box(ascent, line_h);

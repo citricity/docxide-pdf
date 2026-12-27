@@ -17,7 +17,7 @@ CHARS = [*range(0x20, 0x7F), *range(0xA0, 0x180), 0x192, 0x218, 0x219, 0x21A, 0x
 EAST_ASIAN = {'MS Gothic', 'MS PGothic', 'MS UI Gothic', 'Yu Gothic', 'Yu Gothic Light', 'SimSun', 'NSimSun',
               'Microsoft YaHei', 'Microsoft JhengHei', 'Malgun Gothic'}
 # No stand-in looks like these.
-SKIP = {'Impact', 'Segoe UI Symbol', 'Segoe UI Emoji'}
+SKIP = {'Impact'}
 # The Unicode character a stand-in draws for each code from 0x20 on; blank where there is none.
 SYMBOLS = {
     'Symbol':

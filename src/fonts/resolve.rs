@@ -443,6 +443,8 @@ fn stand_ins(name: &str) -> &'static [&'static str] {
                 "OpenSymbol",
             ],
         ),
+        ("Segoe UI Symbol", SIGNS),
+        ("Segoe UI Emoji", SIGNS),
         ("Wingdings", SIGNS),
         ("Wingdings 2", SIGNS),
         ("Wingdings 3", SIGNS),
@@ -915,12 +917,9 @@ pub(crate) fn register_font(
             let mut faces = stand_ins(name).to_vec();
             // No free face has all of a symbol font's: the one with most of
             // the document's goes first.
-            if let Some((face, _)) = numbers.filter(|(f, _)| !f.symbols.is_empty()) {
-                let drawn: FastSet<char> = ctx
-                    .used_chars
-                    .iter()
-                    .filter_map(|&c| face.symbol(c))
-                    .collect();
+            if faces.contains(&"OpenSymbol") {
+                let symbol = |c| numbers.and_then(|(f, _)| f.symbol(c)).unwrap_or(c);
+                let drawn: FastSet<char> = ctx.used_chars.iter().map(|&c| symbol(c)).collect();
                 faces.sort_by_cached_key(|f| {
                     std::cmp::Reverse(covered_chars(f, &drawn, ctx.font_index).len())
                 });
