@@ -5,7 +5,7 @@ use std::io::{Read, Seek};
 use crate::fast_hash::FastMap;
 use crate::model::{
     Alignment, CellBorder, CellVAlign, LineSpacing, TabStop, TableAlignment, TextFill, TextGlow,
-    TextOutline, TextShadow,
+    TextOutline, TextShadow, VertAlign,
 };
 
 pub(super) use super::theme::*;
@@ -93,6 +93,7 @@ pub(super) struct StyleDefaults {
     /// italic) and letter; None for a letter that stays in the face.
     plain_complex: RefCell<FastMap<(String, bool, bool), FastMap<char, PlainComplexFace>>>,
     pub(super) position: Option<f32>,
+    pub(super) vertical_align: Option<VertAlign>,
     pub(super) bold: bool,
     pub(super) italic: bool,
     pub(super) caps: bool,
@@ -222,6 +223,7 @@ pub(super) struct RunProps {
     pub(super) num_form: Option<Option<[u8; 4]>>,
     /// `w:position`: points the run is raised (negative: lowered).
     pub(super) position: Option<f32>,
+    pub(super) vertical_align: Option<VertAlign>,
     pub(super) text_outline: Option<TextOutline>,
     pub(super) text_fill: Option<TextFill>,
     pub(super) text_shadow: Option<TextShadow>,
@@ -319,6 +321,11 @@ pub(super) fn parse_run_props(rpr: roxmltree::Node, theme: &ThemeFonts) -> RunPr
             [("lining", *b"lnum"), ("oldStyle", *b"onum")],
         ),
         position: half_points(rpr, "position"),
+        vertical_align: wml_attr(rpr, "vertAlign").map(|v| match v {
+            "superscript" => VertAlign::Superscript,
+            "subscript" => VertAlign::Subscript,
+            _ => VertAlign::Baseline,
+        }),
         text_outline: parse_text_outline(rpr, theme),
         text_fill: parse_text_fill(rpr, theme),
         text_shadow: parse_text_shadow(rpr, theme),
@@ -369,6 +376,7 @@ impl RunProps {
             num_spacing,
             num_form,
             position,
+            vertical_align,
             text_outline,
             text_fill,
             text_shadow,
@@ -822,6 +830,7 @@ pub(super) fn parse_styles<R: Read + Seek>(
                 form: r.num_form.flatten(),
             };
             defaults.position = r.position;
+            defaults.vertical_align = r.vertical_align;
             defaults.bold = r.bold.unwrap_or(false);
             defaults.italic = r.italic.unwrap_or(false);
             defaults.caps = r.caps.unwrap_or(false);
@@ -1363,6 +1372,32 @@ mod tests {
             panic!("expected paragraph")
         };
         assert_eq!((p.runs[0].font_size, p.runs[0].bold), (14.0, true));
+    }
+
+    #[test]
+    fn raised_text_comes_from_the_styles_and_defaults_too() {
+        use crate::model::VertAlign::{Baseline, Subscript, Superscript};
+        const NS: &str =
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let runs = r#"<w:r><w:t>a</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Up"/></w:rPr><w:t>b</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Up"/><w:vertAlign w:val="baseline"/></w:rPr><w:t>c</w:t></w:r>"#;
+        let document =
+            format!("<w:document {NS}><w:body><w:p>{runs}</w:p><w:sectPr/></w:body></w:document>");
+        let aligns = |defaults: &str| {
+            let styles = format!(
+                r#"<w:styles {NS}><w:docDefaults><w:rPrDefault><w:rPr>{defaults}</w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="character" w:styleId="Up"><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style></w:styles>"#
+            );
+            let doc = crate::docx::parse_parts(&[
+                ("word/document.xml", document.as_str()),
+                ("word/styles.xml", styles.as_str()),
+            ]);
+            let crate::model::Block::Paragraph(p) = &doc.sections[0].blocks[0] else {
+                panic!("expected paragraph")
+            };
+            p.runs.iter().map(|r| r.vertical_align).collect::<Vec<_>>()
+        };
+        assert_eq!(aligns(""), [Baseline, Superscript, Baseline]);
+        let lowered = aligns(r#"<w:vertAlign w:val="subscript"/>"#);
+        assert_eq!(lowered, [Subscript, Superscript, Baseline]);
     }
 
     #[test]
