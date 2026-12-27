@@ -1,5 +1,6 @@
 //! Resolving a run's font to a face: embedded fonts, the fontTable, Word's substitution and CJK rules, and per-character rescue fonts.
 
+use super::office_metrics::OfficeFace;
 use super::*;
 
 /// Font metrics bundled with resolution metadata from the font discovery phase.
@@ -58,11 +59,14 @@ fn try_font(
     italic: bool,
     refs: FontRefs,
     win_box: bool,
+    stands_for: Option<&'static OfficeFace>,
     alloc: &mut impl FnMut() -> Ref,
     ctx: &FontContext,
 ) -> Option<ResolvedFont> {
     let mut embed = |data: &[u8], face_index: u32| {
-        embed::embed_truetype(pdf, refs, candidate, data, face_index, win_box, ctx, alloc)
+        embed::embed_truetype(
+            pdf, refs, candidate, data, face_index, win_box, stands_for, ctx, alloc,
+        )
     };
 
     // An installed family wins over the document's embedded copy; the copy
@@ -357,25 +361,90 @@ fn known_font_alias(name: &str) -> Option<&'static str> {
     }
 }
 
-/// The faces with the advance widths of one of Word's own, for machines
-/// without Office's fonts (a stock Mac or Linux box): they keep its line breaks
-/// and pages. Only reached when the real font is neither installed nor embedded,
-/// and tried before the document's altName, which Word, having the font, never
-/// looks at.
-fn metric_clones(name: &str) -> &'static [&'static str] {
-    const CLONES: &[(&str, &[&str])] = &[
-        ("Arial", &["Liberation Sans", "Arimo"]),
+/// Free faces to draw one of Word's own in, for machines without Office's fonts
+/// (a stock Mac or Linux box). Where one has the font's own advance widths it
+/// comes first; the others are the closest in width of their kind, and take the
+/// font's widths and line box from `office_metrics`. Either way Word's line
+/// breaks and pages stay. Only reached when the real font is neither installed
+/// nor embedded, and tried before the document's altName, which Word, having
+/// the font, never looks at.
+fn stand_ins(name: &str) -> &'static [&'static str] {
+    const SANS: &[&str] = &["Liberation Sans", "Arimo"];
+    const JAPANESE: &[&str] = &["Noto Sans CJK JP"];
+    const STAND_INS: &[(&str, &[&str])] = &[
+        ("Arial", SANS),
         ("Times New Roman", &["Liberation Serif", "Tinos"]),
         ("Courier New", &["Liberation Mono", "Cousine"]),
         ("Calibri", &["Carlito"]),
+        ("Calibri Light", &["Carlito"]),
         ("Cambria", &["Caladea"]),
-        ("Georgia", &["Gelasio"]),
-        ("Arial Narrow", &["Liberation Sans Narrow"]),
+        ("Georgia", &["Gelasio", "DejaVu Serif Condensed", "Caladea"]),
+        ("Arial Narrow", &["Liberation Sans Narrow", "Carlito"]),
+        ("Arial Black", SANS),
+        ("Aptos", SANS),
+        ("Aptos Display", SANS),
+        ("Aptos Narrow", &["Carlito"]),
+        ("Book Antiqua", &["TeX Gyre Pagella", "Caladea"]),
+        ("Palatino Linotype", &["TeX Gyre Pagella", "Caladea"]),
+        ("Bookman Old Style", &["TeX Gyre Bonum", "DejaVu Serif"]),
+        ("Candara", &["Carlito"]),
+        ("Century", &["TeX Gyre Schola", "DejaVu Serif Condensed"]),
+        (
+            "Century Gothic",
+            &["TeX Gyre Adventor", "Noto Sans", "DejaVu Sans"],
+        ),
+        ("Comic Sans MS", &["Comic Neue", "Liberation Sans", "Arimo"]),
+        ("Consolas", &["Liberation Mono", "Cousine"]),
+        ("Constantia", &["Caladea"]),
+        ("Corbel", &["Carlito"]),
+        ("Franklin Gothic Medium", SANS),
+        ("Garamond", &["Liberation Serif", "Tinos"]),
+        ("Lucida Console", &["DejaVu Sans Mono"]),
+        ("Lucida Sans Unicode", &["DejaVu Sans"]),
+        (
+            "Segoe UI",
+            &["Selawik", "Noto Sans Display", "Liberation Sans", "Arimo"],
+        ),
+        (
+            "Segoe UI Light",
+            &["Noto Sans Display", "Liberation Sans", "Arimo"],
+        ),
+        (
+            "Segoe UI Semibold",
+            &["Noto Sans Display", "Liberation Sans", "Arimo"],
+        ),
+        (
+            "Segoe UI Semilight",
+            &["Noto Sans Display", "Liberation Sans", "Arimo"],
+        ),
+        (
+            "Tahoma",
+            &["DejaVu Sans Condensed", "Liberation Sans", "Arimo"],
+        ),
+        ("Trebuchet MS", SANS),
+        ("Verdana", &["DejaVu Sans"]),
+        ("MS Gothic", JAPANESE),
+        ("MS PGothic", JAPANESE),
+        ("MS UI Gothic", JAPANESE),
+        ("Yu Gothic", JAPANESE),
+        ("Yu Gothic Light", JAPANESE),
+        ("SimSun", &["Noto Serif CJK SC", "Noto Sans CJK SC"]),
+        ("NSimSun", &["Noto Serif CJK SC", "Noto Sans CJK SC"]),
+        ("Microsoft YaHei", &["Noto Sans CJK SC"]),
+        ("Microsoft JhengHei", &["Noto Sans CJK TC"]),
+        ("Malgun Gothic", &["Noto Sans CJK KR"]),
     ];
-    CLONES
+    STAND_INS
         .iter()
         .find(|(of, _)| name.trim().eq_ignore_ascii_case(of))
-        .map_or(&[], |(_, clones)| clones)
+        .map_or(&[], |(_, faces)| faces)
+}
+
+/// The Office fonts whose regular weight a stand-in's bold draws.
+fn is_heavy(name: &str) -> bool {
+    ["Arial Black", "Segoe UI Semibold"]
+        .iter()
+        .any(|heavy| name.trim().eq_ignore_ascii_case(heavy))
 }
 
 fn has_cjk_chars(chars: &FastSet<char>) -> bool {
@@ -815,14 +884,24 @@ pub(crate) fn register_font(
     let win_box = std::cell::Cell::new(keeps_win_box(primary));
 
     let style = std::cell::Cell::new((bold, italic));
+    // The Office face the resolved one stands in for.
+    let office = std::cell::Cell::new(None);
     let mut try_candidate = |name: &str| {
         let (bold, italic) = style.get();
-        let mut face =
-            |name: &str| try_font(pdf, name, bold, italic, refs, win_box.get(), alloc, ctx);
-        face(name).or_else(|| {
-            metric_clones(name).iter().find_map(|&clone| {
-                let m = face(clone)?;
-                log::info!("Font substitution: {name} → metric clone \"{clone}\"");
+        let mut face = |name: &str, bold, stands_for| {
+            let win_box = win_box.get();
+            try_font(
+                pdf, name, bold, italic, refs, win_box, stands_for, alloc, ctx,
+            )
+        };
+        office.set(None);
+        face(name, bold, None).or_else(|| {
+            let numbers = OfficeFace::find(name, bold, italic);
+            let own_widths = numbers.filter(|&(_, own)| own).map(|(f, _)| f);
+            stand_ins(name).iter().find_map(|&stand_in| {
+                let m = face(stand_in, bold || is_heavy(name), own_widths)?;
+                log::info!("Font substitution: {name} → stand-in \"{stand_in}\"");
+                office.set(numbers.map(|(f, _)| f));
                 Some(m)
             })
         })
@@ -1077,6 +1156,10 @@ pub(crate) fn register_font(
         }
     };
 
+    if let Some(face) = office.get() {
+        face.set_line_box(&mut entry, win_box.get());
+    }
+
     // Word online measures Bahnschrift lines with Bahnschrift's own metrics; where
     // no static face is installed we draw Calibri glyphs on them (100pt
     // probes 2026-11-07: baseline 0.9965 em below the line top, 1.2004 em lines, for
@@ -1180,12 +1263,12 @@ mod tests {
     }
 
     #[test]
-    fn word_defaults_fall_back_to_their_metric_clones() {
-        assert_eq!(metric_clones("Calibri"), ["Carlito"]);
-        assert_eq!(metric_clones("Cambria"), ["Caladea"]);
-        assert_eq!(metric_clones("times new roman")[0], "Liberation Serif");
-        assert_eq!(metric_clones("Courier New")[0], "Liberation Mono");
-        assert!(metric_clones("Zqx Alpha").is_empty());
+    fn word_defaults_fall_back_to_their_stand_ins() {
+        assert_eq!(stand_ins("Calibri"), ["Carlito"]);
+        assert_eq!(stand_ins("Cambria"), ["Caladea"]);
+        assert_eq!(stand_ins("times new roman")[0], "Liberation Serif");
+        assert_eq!(stand_ins("Courier New")[0], "Liberation Mono");
+        assert!(stand_ins("Zqx Alpha").is_empty());
         assert_eq!(known_font_alias("Carlito"), Some("Calibri"));
         // Asked for by these names, a face keeps its win box; Carlito's
         // stand-in Calibri and Constantia do not.
@@ -1195,7 +1278,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_word_font_takes_its_metric_clone_before_its_alt_name() {
+    fn a_missing_word_font_takes_its_stand_in_before_its_alt_name() {
         // Of the two faces only the clone has U+2011.
         let clone: &[u8] = include_bytes!("testdata/nb-hyphen-native.ttf");
         let alt: &[u8] = include_bytes!("testdata/nb-hyphen-none.ttf");
@@ -1241,6 +1324,46 @@ mod tests {
         let drawn = entry.char_to_gid.expect("a face was found");
         assert!(drawn.contains_key(&'\u{2011}'), "drawn in the clone");
         assert_eq!(entry.missing.map(|m| m.name).as_deref(), Some(name));
+    }
+
+    #[test]
+    fn a_stand_in_takes_the_missing_fonts_widths_and_line_box() {
+        let face: &[u8] = include_bytes!("testdata/nb-hyphen-native.ttf");
+        let embedded: EmbeddedFonts = [(
+            ("dejavu sans".to_string(), false, false),
+            std::sync::Arc::new(face.to_vec()),
+        )]
+        .into();
+        let chars: FastSet<char> = "-".chars().collect();
+        let ctx = FontContext {
+            embedded_fonts: &embedded,
+            font_table: &Default::default(),
+            used_chars: &chars,
+            word_text: true,
+            shaped: true,
+            extra_glyphs: None,
+            ligature_text: "",
+            figure_text: &[],
+            composition_text: "",
+            font_index: &FontIndex::default(),
+            font_files: &FontFiles::default(),
+        };
+        let mut next = 0;
+        let mut alloc = || {
+            next += 1;
+            Ref::new(next)
+        };
+        let mut pdf = Pdf::new();
+        let mut register =
+            |name: &str| register_font(&mut pdf, name, false, false, "F1".into(), &mut alloc, &ctx);
+        // Verdana's hyphen is 930 of 2048 units, its lines 2059 + 430.
+        let verdana = register("Verdana");
+        assert!((verdana.char_width_1000('-') - 454.1).abs() < 0.1);
+        assert!((verdana.line_h_ratio.unwrap() - 1.2153).abs() < 0.001);
+        assert!((verdana.ascender_ratio.unwrap() - 1.0054).abs() < 0.001);
+        // Asked for by its own name, the face keeps its numbers.
+        let own = register("DejaVu Sans");
+        assert!((own.char_width_1000('-') - 454.1).abs() > 1.0);
     }
 
     #[test]
