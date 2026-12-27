@@ -351,15 +351,31 @@ fn known_font_alias(name: &str) -> Option<&'static str> {
         "Liberation Sans" => Some("Arial"),
         "Liberation Serif" => Some("Times New Roman"),
         "Carlito" => Some("Calibri"),
-        // The other way round, for machines without Office's fonts (a stock Mac or Linux box):
-        // Word's default faces fall to their metric-compatible clones instead of Arial, which
-        // keeps line breaks and pagination. Only reached when the real font isn't installed.
-        "Calibri" => Some("Carlito"),
-        "Cambria" => Some("Caladea"),
         "Palatino Linotype" => Some("Palatino"),
         "標楷體" | "DFKai-SB" => Some("BiauKai"),
         _ => None,
     }
+}
+
+/// The faces with the advance widths of one of Word's own, for machines
+/// without Office's fonts (a stock Mac or Linux box): they keep its line breaks
+/// and pages. Only reached when the real font is neither installed nor embedded,
+/// and tried before the document's altName, which Word, having the font, never
+/// looks at.
+fn metric_clones(name: &str) -> &'static [&'static str] {
+    const CLONES: &[(&str, &[&str])] = &[
+        ("Arial", &["Liberation Sans", "Arimo"]),
+        ("Times New Roman", &["Liberation Serif", "Tinos"]),
+        ("Courier New", &["Liberation Mono", "Cousine"]),
+        ("Calibri", &["Carlito"]),
+        ("Cambria", &["Caladea"]),
+        ("Georgia", &["Gelasio"]),
+        ("Arial Narrow", &["Liberation Sans Narrow"]),
+    ];
+    CLONES
+        .iter()
+        .find(|(of, _)| name.trim().eq_ignore_ascii_case(of))
+        .map_or(&[], |(_, clones)| clones)
 }
 
 fn has_cjk_chars(chars: &FastSet<char>) -> bool {
@@ -801,7 +817,15 @@ pub(crate) fn register_font(
     let style = std::cell::Cell::new((bold, italic));
     let mut try_candidate = |name: &str| {
         let (bold, italic) = style.get();
-        try_font(pdf, name, bold, italic, refs, win_box.get(), alloc, ctx)
+        let mut face =
+            |name: &str| try_font(pdf, name, bold, italic, refs, win_box.get(), alloc, ctx);
+        face(name).or_else(|| {
+            metric_clones(name).iter().find_map(|&clone| {
+                let m = face(clone)?;
+                log::info!("Font substitution: {name} → metric clone \"{clone}\"");
+                Some(m)
+            })
+        })
     };
 
     // Word looks the run's whole name up: "Archivo;sans-serif" has no entry
@@ -1157,14 +1181,66 @@ mod tests {
 
     #[test]
     fn word_defaults_fall_back_to_their_metric_clones() {
-        assert_eq!(known_font_alias("Calibri"), Some("Carlito"));
-        assert_eq!(known_font_alias("Cambria"), Some("Caladea"));
+        assert_eq!(metric_clones("Calibri"), ["Carlito"]);
+        assert_eq!(metric_clones("Cambria"), ["Caladea"]);
+        assert_eq!(metric_clones("times new roman")[0], "Liberation Serif");
+        assert_eq!(metric_clones("Courier New")[0], "Liberation Mono");
+        assert!(metric_clones("Zqx Alpha").is_empty());
         assert_eq!(known_font_alias("Carlito"), Some("Calibri"));
         // Asked for by these names, a face keeps its win box; Carlito's
         // stand-in Calibri and Constantia do not.
         assert!(keeps_win_box("Calibri") && keeps_win_box("calibri light"));
         assert!(keeps_win_box("Palatino Linotype"));
         assert!(!keeps_win_box("Carlito") && !keeps_win_box("Constantia"));
+    }
+
+    #[test]
+    fn a_missing_word_font_takes_its_metric_clone_before_its_alt_name() {
+        // Of the two faces only the clone has U+2011.
+        let clone: &[u8] = include_bytes!("testdata/nb-hyphen-native.ttf");
+        let alt: &[u8] = include_bytes!("testdata/nb-hyphen-none.ttf");
+        let embedded: EmbeddedFonts = [("liberation serif", clone), ("zqx alt", alt)]
+            .map(|(name, face)| {
+                let key = (name.to_string(), false, false);
+                (key, std::sync::Arc::new(face.to_vec()))
+            })
+            .into();
+        let table: FontTable = [(
+            "Times New Roman".to_string(),
+            crate::model::FontTableEntry {
+                alt_name: Some("Zqx Alt".into()),
+                family: FontFamily::Roman,
+                charset: None,
+                latin_code_page: true,
+                thaana: false,
+            },
+        )]
+        .into();
+        let chars: FastSet<char> = "-\u{2011}".chars().collect();
+        let ctx = FontContext {
+            embedded_fonts: &embedded,
+            font_table: &table,
+            used_chars: &chars,
+            word_text: true,
+            shaped: true,
+            extra_glyphs: None,
+            ligature_text: "",
+            figure_text: &[],
+            composition_text: "",
+            font_index: &FontIndex::default(),
+            font_files: &FontFiles::default(),
+        };
+        let mut pdf = Pdf::new();
+        let mut next = 0;
+        let mut alloc = || {
+            next += 1;
+            Ref::new(next)
+        };
+        let name = "Times New Roman";
+        let entry = register_font(&mut pdf, name, false, false, "F1".into(), &mut alloc, &ctx);
+        let drawn = entry.char_to_gid.expect("a face was found");
+        assert!(drawn.contains_key(&'\u{2011}'), "drawn in the clone");
+        assert_eq!(entry.missing.map(|m| m.name).as_deref(), Some(name));
     }
 
     #[test]
