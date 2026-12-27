@@ -46,8 +46,7 @@ fn para_has_visible_content(para: &CellParagraphLayout) -> bool {
         || para.lines.iter().any(|l| !l.is_blank())
         || !para.floating_images.is_empty()
         || para.image_name.is_some()
-        || para.has_textboxes
-        || para.has_connectors
+        || para.has_shapes
 }
 
 /// Total content height including trailing space_after, matching Word's vAlign calculation.
@@ -425,6 +424,17 @@ fn render_cell_content(
                         hf_sub,
                         behind.as_deref_mut(),
                     );
+                    render_cell_diagrams(
+                        content,
+                        src,
+                        cell_x,
+                        col_w,
+                        cm.left,
+                        para_top + valign_off,
+                        ctx,
+                        &mut tagger,
+                        hf_sub,
+                    );
                 }
                 for fi in para.floating_images.iter().filter(above_shapes) {
                     cell_figure(content, &mut tagger, None, fi.tagging(), |c| {
@@ -634,6 +644,54 @@ fn render_cell_floating_shapes(
         if let Some((layer, shape)) = layer.zip(shape) {
             layer.push((tb.z_index, shape));
         }
+    }
+}
+
+/// A cell paragraph's SmartArt, floating and inline.
+fn render_cell_diagrams(
+    content: &mut Content,
+    para: &Paragraph,
+    cell_x: f32,
+    col_w: f32,
+    text_inset: f32,
+    para_top: f32,
+    ctx: &RenderContext,
+    tagger: &mut Option<CellTagger<'_>>,
+    hf_sub: Option<&HfSubstitution>,
+) {
+    use crate::model::HorizontalPosition;
+
+    let sheet = cell_sheet(tagger, hf_sub, ctx);
+    let mut inline_top = para_top;
+    for diagram in para.floating_smartart.iter().chain(&para.smartart) {
+        let (x, y) = match &diagram.anchor {
+            // Placed like a cell's text boxes.
+            Some(anchor) => {
+                let h_off = match anchor.h_position {
+                    HorizontalPosition::Offset(o) => text_inset + o,
+                    p => p.on_page(sheet).place(0.0, col_w, anchor.width.into()),
+                };
+                let y = para_top - anchor.v_position.offset_or_zero();
+                (cell_x + h_off, y)
+            }
+            None => {
+                let y = inline_top;
+                inline_top -= diagram.display_height;
+                (cell_x + text_inset + para.indent_left, y)
+            }
+        };
+        let alt = super::smartart_alt(std::slice::from_ref(diagram));
+        cell_figure(content, tagger, None, (alt.as_deref(), false), |c| {
+            super::smartart::render_smartart(
+                c,
+                diagram,
+                x,
+                y,
+                ctx.fonts,
+                ctx.smartart_font_key,
+                ctx.smartart_image_names,
+            )
+        });
     }
 }
 
@@ -3312,5 +3370,88 @@ mod floating_nested_visibility_tests {
         }];
         assert_eq!(items[0].height(), 0.0);
         assert!(cell_has_visible_content(&items));
+    }
+}
+
+#[cfg(test)]
+mod cell_drawing_tests {
+    use super::super::header_footer::tests::first_page_baselines;
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    const RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    /// The baselines of a one-cell table: `graphic`, then "Title", then "after".
+    fn cell(
+        container: &str,
+        graphic: &str,
+        rel: &str,
+        part: (&str, Vec<u8>),
+    ) -> Vec<(String, f32)> {
+        let document = format!(
+            r#"<w:document {NS}><w:body><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:drawing>{container}{graphic}{}</w:drawing></w:r><w:r><w:t>Title</w:t></w:r></w:p><w:p><w:r><w:t>after</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/><w:sectPr/></w:body></w:document>"#,
+            if container.contains("<wp:anchor") {
+                "</wp:anchor>"
+            } else {
+                "</wp:inline>"
+            }
+        );
+        let rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel}</Relationships>"#
+        );
+        first_page_baselines(&[
+            ("word/document.xml", document.into_bytes()),
+            ("word/_rels/document.xml.rels", rels.into_bytes()),
+            part,
+        ])
+    }
+
+    fn anchor(top_pt: i32, wrap: &str) -> String {
+        format!(
+            r#"<wp:anchor behindDoc="0" layoutInCell="1" relativeHeight="1"><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="2413000" cy="635000"/>{wrap}<wp:docPr id="1" name="d"/>"#,
+            top_pt * 12700
+        )
+    }
+
+    fn baseline(lines: &[(String, f32)], text: &str) -> f32 {
+        let line = lines.iter().find(|(t, _)| t == text);
+        line.unwrap_or_else(|| panic!("no {text:?} in {lines:?}")).1
+    }
+
+    #[test]
+    fn a_cells_diagram_is_drawn() {
+        let graphic = r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId1" r:lo="rId1" r:qs="rId1" r:cs="rId1"/></a:graphicData></a:graphic>"#;
+        let drawing = r#"<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="381000"/></a:xfrm><a:prstGeom prst="rect"/></dsp:spPr><dsp:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1000"/><a:t>Step</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="381000"/></dsp:txXfrm></dsp:sp></dsp:spTree></dsp:drawing>"#;
+        let rel = r#"<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="diagrams/drawing1.xml"/>"#;
+        let inline =
+            r#"<wp:inline><wp:extent cx="2413000" cy="635000"/><wp:docPr id="1" name="d"/>"#;
+        for container in [&anchor(60, "<wp:wrapNone/>"), inline] {
+            let part = ("word/diagrams/drawing1.xml", drawing.as_bytes().to_vec());
+            let lines = cell(container, graphic, rel, part);
+            let step = baseline(&lines, "Step");
+            if container != inline {
+                let below = baseline(&lines, "Title") - step;
+                assert!((50.0..75.0).contains(&below), "{below}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_below_a_cells_line_leaves_it_whole() {
+        let graphic = r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId1"/><a:stretch/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic>"#;
+        let rel =
+            format!(r#"<Relationship Id="rId1" Type="{RELS}/image" Target="media/image1.png"/>"#);
+        let mut png = Vec::new();
+        image::RgbImage::new(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // 190pt of the cell's 200pt: no room beside it.
+        let container = anchor(20, r#"<wp:wrapSquare wrapText="bothSides"/>"#);
+        let part = ("word/media/image1.png", png);
+        let lines = cell(&container, graphic, &rel, part);
+        let below = baseline(&lines, "Title") - baseline(&lines, "after");
+        assert!(
+            (55.0..80.0).contains(&below),
+            "after goes under the picture: {below}"
+        );
     }
 }

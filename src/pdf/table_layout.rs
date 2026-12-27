@@ -5,7 +5,7 @@ use crate::fonts::{FontEntry, font_key_buf};
 
 use crate::model::{
     Alignment, Block, CellMargins, HorizontalPosition, Table, TextDirection, VMerge,
-    VerticalPosition, WrapType,
+    VerticalPosition,
 };
 
 use super::RenderContext;
@@ -155,8 +155,8 @@ pub(super) struct CellParagraphLayout {
     pub(super) paragraph_mark_vanish: bool,
     pub(super) floating_images: Vec<CellFloatingImageLayout>,
     pub(super) space_after: f32,
-    pub(super) has_textboxes: bool,
-    pub(super) has_connectors: bool,
+    /// It anchors a text box, a connector or a diagram.
+    pub(super) has_shapes: bool,
     /// An exact-spaced paragraph's line height (`RenderOpts::exact_line`).
     pub(super) exact_line: Option<f32>,
 }
@@ -815,27 +815,31 @@ pub(super) fn compute_row_layouts(
                                 // Compute extra left indent from left-aligned
                                 // wrapSquare/Tight floating images so text wraps
                                 // to the right of the image within the cell.
-                                let float_indent_left: f32 = para
-                                    .floating_images
-                                    .iter()
-                                    .filter(|fi| {
-                                        matches!(
-                                            fi.wrap_type,
-                                            WrapType::Square | WrapType::Tight | WrapType::Through
-                                        ) && matches!(
-                                            fi.h_position,
-                                            HorizontalPosition::AlignLeft
-                                                | HorizontalPosition::Offset(_)
-                                        )
-                                    })
-                                    .map(|fi| {
-                                        let left_edge = match fi.h_position {
-                                            HorizontalPosition::Offset(o) => o,
-                                            _ => 0.0,
-                                        };
-                                        left_edge + fi.image.display_width + fi.dist_right
-                                    })
-                                    .fold(0.0f32, f32::max);
+                                let mut float_indent_left: f32 = 0.0;
+                                for fi in para.floating_images.iter().filter(|fi| fi.wrap_type.wraps_beside()) {
+                                    let left_edge = match fi.h_position {
+                                        HorizontalPosition::Offset(o) => o,
+                                        HorizontalPosition::AlignLeft => 0.0,
+                                        _ => continue,
+                                    };
+                                    let indent = left_edge + fi.image.display_width + fi.dist_right;
+                                    match fi.v_position {
+                                        // One below the first line leaves that line
+                                        // its full width, and meets the lines and
+                                        // paragraphs level with it (a leaflet's
+                                        // one-line headings above their pictures).
+                                        VerticalPosition::Offset(o) if o - fi.dist_top >= line_h => {
+                                            let top = para_top + o;
+                                            floats.push(CellFloat {
+                                                top: top - fi.dist_top,
+                                                bottom: top + fi.image.display_height + fi.dist_bottom,
+                                                strip: cell_text_w - indent,
+                                                text_indent: indent,
+                                            });
+                                        }
+                                        _ => float_indent_left = float_indent_left.max(indent),
+                                    }
+                                }
                                 // Lines level with a left floating nested table
                                 // keep clear of it, the rest run full width, as
                                 // beside a wrapping picture.
@@ -1206,8 +1210,10 @@ pub(super) fn compute_row_layouts(
                                         || end_mark_after_table,
                                     floating_images: cell_floats,
                                     space_after,
-                                    has_textboxes: !para.textboxes.is_empty(),
-                                    has_connectors: !para.connectors.is_empty(),
+                                    has_shapes: !para.textboxes.is_empty()
+                                        || !para.connectors.is_empty()
+                                        || !para.smartart.is_empty()
+                                        || !para.floating_smartart.is_empty(),
                                 }));
 
                                 prev_space_after = if mark_hidden
@@ -1565,9 +1571,8 @@ mod tests {
 
     #[test]
     fn a_mark_goes_below_the_float_it_reaches_without_a_strip() {
-        let mark = |floats: &[CellFloat], y, pitch| {
-            below_floats(floats, y, pitch, MIN_NESTED_FLOAT_STRIP)
-        };
+        let mark =
+            |floats: &[CellFloat], y, pitch| below_floats(floats, y, pitch, MIN_NESTED_FLOAT_STRIP);
         // case142, from the cell's top: 240.75pt and 232.4pt tables 11.55pt
         // from text in 271.05pt, the second set under the first and 11.55pt
         // right.

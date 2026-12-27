@@ -2625,14 +2625,14 @@ mod footer_float_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
     /// The baselines (PDF y) of the first page of the document `parts` make.
-    fn first_page_baselines(parts: &[(&str, Vec<u8>)]) -> Vec<(String, f32)> {
+    pub(in crate::pdf) fn first_page_baselines(parts: &[(&str, Vec<u8>)]) -> Vec<(String, f32)> {
         use crate::display::Item;
         let mut doc = crate::docx::parse_parts(parts);
         let recording = super::super::canvas::Recording::start();

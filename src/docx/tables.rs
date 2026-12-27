@@ -832,6 +832,8 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                     } else {
                         (None, 0.0)
                     };
+                    let (floating_smartart, smartart) =
+                        (parsed.smartart.into_iter()).partition(|diagram| diagram.anchor.is_some());
                     let ppr = wml(p, "pPr");
                     let (para_style_id, para_style) = ctx.styles.paragraph_style_of(ppr);
                     let alignment = super::runs::paragraph_alignment(p, ppr, para_style)
@@ -980,6 +982,8 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                         floating_images: parsed.floating_images,
                         textboxes: parsed.textboxes,
                         connectors: parsed.connectors,
+                        smartart,
+                        floating_smartart,
                         style_id: Some(para_style_id.to_string()),
                         contextual_spacing,
                         keep_next: super::paragraph::keep_next(ppr, para_style),

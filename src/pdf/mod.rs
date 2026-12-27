@@ -180,6 +180,8 @@ pub(super) struct RenderContext<'a> {
     /// page gave them, by the box's address (`header_footer::render_hf_textbox`).
     pub(super) hf_box_widths: std::cell::RefCell<crate::fast_hash::FastMap<usize, f32>>,
     pub(super) chart_font_name: &'a str,
+    pub(super) smartart_font_key: &'a str,
+    pub(super) smartart_image_names: &'a HashMap<usize, String>,
     /// Word's `compressPunctuation` setting (see `docx::settings`).
     pub(super) compress_punctuation: bool,
     /// `Document::balance_sbdb_width`.
@@ -1167,6 +1169,8 @@ fn render_pass(
         outline_fonts: Default::default(),
         hf_box_widths: Default::default(),
         chart_font_name: &doc.theme_minor_font,
+        smartart_font_key,
+        smartart_image_names: &images.smartart_image_names,
         compress_punctuation: doc.compress_punctuation,
         balance_sbdb_width: doc.balance_sbdb_width,
         cjk_default_font: doc.cjk_default_font,

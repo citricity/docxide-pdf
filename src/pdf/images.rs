@@ -1435,6 +1435,7 @@ pub(super) fn embed_all_images(
 
     let mut table_cell_image_names: HashMap<usize, String> = HashMap::new();
     let mut effect_table_names: HashMap<usize, EffectXObjs> = HashMap::new();
+    let mut table_paras: Vec<&Paragraph> = Vec::new();
     {
         let mut tables: Vec<&Table> = Vec::new();
         for section in &doc.sections {
@@ -1457,7 +1458,8 @@ pub(super) fn embed_all_images(
                 .flat_map(|tb| tb.content_tables())
                 .map(|(_, t)| t),
         );
-        for para in tables.into_iter().flat_map(|t| t.all_paragraphs()) {
+        table_paras.extend(tables.into_iter().flat_map(|t| t.all_paragraphs()));
+        for para in &table_paras {
             for img in para
                 .image
                 .iter()
@@ -1476,18 +1478,17 @@ pub(super) fn embed_all_images(
     }
 
     let mut smartart_image_names: HashMap<usize, String> = HashMap::new();
-    for section in &doc.sections {
-        for block in &section.blocks {
-            if let Block::Paragraph(para) = block {
-                for diagram in para.smartart.iter().chain(&para.floating_smartart) {
-                    for shape in &diagram.shapes {
-                        if let Some(ref img) = shape.image_fill {
-                            em.embed_keyed(img, &mut smartart_image_names);
-                        }
-                    }
-                }
-            }
-        }
+    let body_paras =
+        (doc.sections.iter().flat_map(|s| &s.blocks)).filter_map(|block| match block {
+            Block::Paragraph(para) => Some(para),
+            _ => None,
+        });
+    for img in (body_paras.chain(table_paras))
+        .flat_map(|para| para.smartart.iter().chain(&para.floating_smartart))
+        .flat_map(|diagram| &diagram.shapes)
+        .filter_map(|shape| shape.image_fill.as_ref())
+    {
+        em.embed_keyed(img, &mut smartart_image_names);
     }
 
     for (i, img) in doc.picture_bullets.iter().enumerate() {
