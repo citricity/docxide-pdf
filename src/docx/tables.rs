@@ -780,9 +780,7 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                         .italic
                         .or_else(|| tbl_style.and_then(|s| s.base_italic));
 
-                    let mut has_text = false;
-                    let mut has_inline_images = false;
-                    for run in &mut runs {
+                    let table_style_text = |run: &mut Run| {
                         // A complex-script run reads the style's cs font,
                         // szCs, bCs and iCs, which it has from
                         // `ctx.cell_complex`; the Latin ones are not its.
@@ -804,6 +802,12 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                                 run.italic = true;
                             }
                         }
+                    };
+
+                    let mut has_text = false;
+                    let mut has_inline_images = false;
+                    for run in &mut runs {
+                        table_style_text(run);
                         if let Some(cc) = cond.color
                             && run.color.is_none()
                         {
@@ -847,7 +851,10 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                     let num_pr = ppr.and_then(|ppr| wml(ppr, "numPr"));
                     let style_num = para_style.and_then(|s| s.num_id.as_deref());
                     let style_ilvl = para_style.and_then(|s| s.num_ilvl);
-                    let mark = super::runs::paragraph_mark_run(ppr, para_style, ctx);
+                    // A list label is written in the mark's formatting: Word
+                    // numbers a 10pt table style's cells in 10pt.
+                    let mut mark = super::runs::paragraph_mark_run(ppr, para_style, ctx);
+                    table_style_text(&mut mark);
                     let numbering = parse_list_info(
                         num_pr,
                         style_num,
@@ -1087,6 +1094,33 @@ fn fit_cell_text(blocks: &mut [Block]) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_list_label_takes_the_table_styles_text() {
+        const NS: &str =
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let document = format!(
+            r#"<w:document {NS}><w:body><w:tbl><w:tblPr><w:tblStyle w:val="T"/></w:tblPr><w:tr><w:tc><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Item</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>"#
+        );
+        let styles = format!(
+            r#"<w:styles {NS}><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="table" w:styleId="T"><w:rPr><w:sz w:val="20"/></w:rPr></w:style></w:styles>"#
+        );
+        let numbering = format!(
+            r#"<w:numbering {NS}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        );
+        let doc = crate::docx::parse_parts(&[
+            ("word/document.xml", document.as_str()),
+            ("word/styles.xml", styles.as_str()),
+            ("word/numbering.xml", numbering.as_str()),
+        ]);
+        let Block::Table(table) = &doc.sections[0].blocks[0] else {
+            panic!("expected table")
+        };
+        let p = table.all_paragraphs().next().unwrap();
+        assert_eq!(p.runs[0].font_size, 10.0);
+        assert_eq!(p.list_label_font_size, Some(10.0));
+        assert_eq!(p.paragraph_mark_font_size, Some(10.0));
+    }
 
     #[test]
     fn text_anchored_relative_y_spec_lifts_by_quarter_points() {
