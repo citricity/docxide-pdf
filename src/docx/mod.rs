@@ -1521,6 +1521,12 @@ fn parse_zip<R: Read + std::io::Seek>(
             && root
                 .descendants()
                 .any(|n| n.has_tag_name((WML_NS, "cellDel"))),
+        // Word writes a theme colour's own value beside it.
+        page_color: wml(root, "background")
+            .filter(|_| settings.display_background)
+            .and_then(|n| n.attribute((WML_NS, "color")))
+            .and_then(parse_hex_color)
+            .filter(|&color| color != [255; 3]),
         font_table,
         picture_bullets: numbering.used_picture_bullets(),
         even_and_odd_headers: settings.even_and_odd_headers,
@@ -1589,6 +1595,27 @@ fn is_cjk_face(name: &str, font_table: &crate::model::FontTable) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_page_colour_counts_only_where_the_settings_show_it() {
+        const NS: &str =
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let color = |color: &str, setting: &str| {
+            let document = format!(
+                r#"<w:document {NS}><w:background w:color="{color}"/><w:body><w:p/><w:sectPr/></w:body></w:document>"#
+            );
+            let settings = format!("<w:settings {NS}>{setting}</w:settings>");
+            super::parse_parts(&[
+                ("word/document.xml", document.as_str()),
+                ("word/settings.xml", settings.as_str()),
+            ])
+            .page_color
+        };
+        let shown = "<w:displayBackgroundShape/>";
+        assert_eq!(color("E2EFD9", shown), Some([0xE2, 0xEF, 0xD9]));
+        assert_eq!(color("E2EFD9", ""), None);
+        assert_eq!(color("FFFFFF", shown), None);
+    }
+
     #[test]
     fn floating_table_anchor_drops_auto_space_before_only() {
         use crate::model::Block;

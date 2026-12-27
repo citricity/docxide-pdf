@@ -328,6 +328,9 @@ pub struct Document {
     /// The markup view prints Word's balloon pane even without comments: a
     /// deleted table cell (`w:cellDel`) gets a "Deleted Cells" balloon.
     pub revision_pane: bool,
+    /// `w:background`, where settings ask for it (`w:displayBackgroundShape`);
+    /// None for white.
+    pub page_color: Option<[u8; 3]>,
     pub font_table: FontTable,
     /// numbering.xml's `w:numPicBullet` pictures in file order; None for one
     /// no paragraph uses.

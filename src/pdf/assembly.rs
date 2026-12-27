@@ -496,6 +496,17 @@ pub(super) fn assemble_pdf_pages(
         }
 
         let mut combined: Vec<u8> = Vec::new();
+        if let Some(color) = doc.page_color {
+            let mut fill = Content::new();
+            fill.save_state();
+            super::color::fill_rgb(&mut fill, color);
+            fill.rect(0.0, 0.0, sp.page_width, sp.page_height)
+                .fill_nonzero()
+                .restore_state();
+            let fill = fill.finish();
+            super::tagging::wrap_artifact(&mut combined, fill.as_slice(), false);
+            combined.push(b'\n');
+        }
         let mut hf_recorded = None;
         let mut borders_recorded = None;
         if let Some(mut hf) = all_hf_contents[i].take() {
