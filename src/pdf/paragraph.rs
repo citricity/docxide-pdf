@@ -804,7 +804,7 @@ pub(super) fn render_paragraph_block(
                         let in_zone = if z.from_table {
                             line_top <= z.top_y
                         } else {
-                            z.reached_by(line_top, line_h, box_h)
+                            z.reached_by(line_top, box_h)
                         };
                         let bottom_threshold = if z.from_table {
                             z.bottom_y + line_h * 0.2
@@ -912,7 +912,7 @@ pub(super) fn render_paragraph_block(
             for i in 0..max_lines {
                 let line_top = eff_top - i as f32 * line_h;
                 let line_bottom = line_top - line_h;
-                let in_zone = fz.reached_by(line_top, line_h, box_h);
+                let in_zone = fz.reached_by(line_top, box_h);
                 if in_zone && line_top > bottom_threshold {
                     let (ex_left, ex_right) =
                         fz.exclusion_in_band(line_top.min(fz.top_y), line_bottom);

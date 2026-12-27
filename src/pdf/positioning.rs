@@ -1228,18 +1228,19 @@ impl FloatZone {
         }
     }
 
-    /// Whether a line `line_h` tall from `line_top` reaches down into the zone;
-    /// `box_h` of it (`float_overlap_h`) counts against a float.
+    /// Whether a line from `line_top` reaches down into the zone: `box_h` of
+    /// its height counts (`float_overlap_h`).
     ///
     /// Word wraps a line beside a float however little that box enters it, for
     /// page-, margin- and paragraph-anchored floats and polygons alike (Word
     /// probes, a picture's top stepped 0.5pt through a line: 0.5pt in wraps,
     /// boxes that meet do not).
     /// ponytail: floating tables keep an unprobed 20% threshold (case40,
-    /// case45-47).
-    pub(super) fn reached_by(&self, line_top: f32, line_h: f32, box_h: f32) -> bool {
+    /// case45-47), of the box too: a 1.5-spaced line whose 14.6pt box ends
+    /// above a table 15.5pt down runs full width in Word.
+    pub(super) fn reached_by(&self, line_top: f32, box_h: f32) -> bool {
         if self.from_table {
-            line_top - line_h < self.top_y - line_h * 0.2
+            line_top - box_h < self.top_y - box_h * 0.2
         } else {
             line_top - box_h < self.top_y - 0.1
         }
@@ -1829,7 +1830,7 @@ mod tests {
         };
         let reached = |down: f32, line_h: f32, leading: f32, mode| {
             let box_h = super::float_overlap_h(line_h, leading, mode);
-            zone(-down).reached_by(0.0, line_h, box_h)
+            zone(-down).reached_by(0.0, box_h)
         };
         // Word probes, Arial 10: single, then 1.5 lines.
         for mode in [14, 15] {
@@ -1849,8 +1850,8 @@ mod tests {
             from_table: true,
             ..zone(-10.0)
         };
-        assert!(!table.reached_by(0.0, 11.5, 11.5));
-        assert!(table.reached_by(0.0, 13.0, 13.0));
+        assert!(!table.reached_by(0.0, 11.5));
+        assert!(table.reached_by(0.0, 13.0));
     }
 
     /// dienten_sewer_connection_application: a column-wide table follows
