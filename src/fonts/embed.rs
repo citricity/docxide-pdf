@@ -1110,40 +1110,71 @@ fn is_east_asian_font(face: &Face) -> bool {
 /// Writes advance widths into a TrueType program's `hmtx`: the PDF's `/W` and
 /// the program it embeds have to agree (PDF/UA 7.21.5). A program without the
 /// table (a bare CFF subset) is left alone.
-fn set_advances(font: &mut [u8], widths: impl Iterator<Item = (u16, u16)>) {
+///
+/// The table may leave out the advances of the last glyphs where they are all
+/// alike, as the subsetter does, so a new one that has them all is appended.
+fn set_advances(font: &mut Vec<u8>, widths: impl Iterator<Item = (u16, u16)>) {
+    let be16 = |font: &[u8], at: usize| {
+        let bytes = font.get(at..at + 2)?;
+        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+    };
     let be32 = |font: &[u8], at: usize| {
         let bytes = font.get(at..at + 4)?;
         Some(u32::from_be_bytes(bytes.try_into().ok()?) as usize)
     };
     // The directory entry of a table (tag, checksum, offset, length).
     let entry = |font: &[u8], tag: &[u8]| {
-        let count = usize::from(u16::from_be_bytes([*font.get(4)?, *font.get(5)?]));
-        (0..count)
+        (0..usize::from(be16(font, 4)?))
             .map(|i| 12 + 16 * i)
             .find(|&at| font.get(at..at + 4) == Some(tag))
     };
-    let Some((hmtx_entry, hmtx, metrics)) = (|| {
-        let hhea = be32(font, entry(font, b"hhea")? + 8)?;
-        let metrics = u16::from_be_bytes([*font.get(hhea + 34)?, *font.get(hhea + 35)?]);
-        let at = entry(font, b"hmtx")?;
-        Some((at, be32(font, at + 8)?, metrics))
-    })() else {
+    let read = |font: &[u8]| {
+        let hhea_entry = entry(font, b"hhea")?;
+        let hmtx_entry = entry(font, b"hmtx")?;
+        let hhea = be32(font, hhea_entry + 8)?;
+        let hmtx = be32(font, hmtx_entry + 8)?;
+        let glyphs = usize::from(be16(font, be32(font, entry(font, b"maxp")? + 8)? + 4)?);
+        let long = usize::from(be16(font, hhea + 34)?);
+        // (advance, left side bearing) of each glyph.
+        let metrics = (0..glyphs)
+            .map(|gid| {
+                let advance = be16(font, hmtx + 4 * gid.min(long.checked_sub(1)?))?;
+                let bearing = if gid < long {
+                    4 * gid + 2
+                } else {
+                    4 * long + 2 * (gid - long)
+                };
+                Some((advance, be16(font, hmtx + bearing)?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((hhea_entry, hhea, hmtx_entry, metrics))
+    };
+    let Some((hhea_entry, hhea, hmtx_entry, mut metrics)) = read(font) else {
         return;
     };
-    for (gid, width) in widths.filter(|&(gid, _)| gid < metrics) {
-        let at = hmtx + 4 * usize::from(gid);
-        if let Some(advance) = font.get_mut(at..at + 2) {
-            advance.copy_from_slice(&width.to_be_bytes());
+    for (gid, width) in widths {
+        if let Some(metric) = metrics.get_mut(usize::from(gid)) {
+            metric.0 = width;
         }
     }
-    let length = be32(font, hmtx_entry + 12).unwrap_or(0);
-    let table = font.get(hmtx..hmtx + length).unwrap_or_default();
-    let checksum = table.chunks(4).fold(0u32, |sum, word| {
-        let mut bytes = [0; 4];
-        bytes[..word.len()].copy_from_slice(word);
-        sum.wrapping_add(u32::from_be_bytes(bytes))
-    });
-    font[hmtx_entry + 4..hmtx_entry + 8].copy_from_slice(&checksum.to_be_bytes());
+    font.resize(font.len().next_multiple_of(4), 0);
+    let hmtx = font.len();
+    for (advance, bearing) in &metrics {
+        font.extend(advance.to_be_bytes());
+        font.extend(bearing.to_be_bytes());
+    }
+    let length = font.len() - hmtx;
+    font[hhea + 34..hhea + 36].copy_from_slice(&(metrics.len() as u16).to_be_bytes());
+    font[hmtx_entry + 8..hmtx_entry + 12].copy_from_slice(&(hmtx as u32).to_be_bytes());
+    font[hmtx_entry + 12..hmtx_entry + 16].copy_from_slice(&(length as u32).to_be_bytes());
+    for (entry, at, length) in [(hhea_entry, hhea, 36), (hmtx_entry, hmtx, length)] {
+        let checksum = font[at..at + length].chunks(4).fold(0u32, |sum, word| {
+            let mut bytes = [0; 4];
+            bytes[..word.len()].copy_from_slice(word);
+            sum.wrapping_add(u32::from_be_bytes(bytes))
+        });
+        font[entry + 4..entry + 8].copy_from_slice(&checksum.to_be_bytes());
+    }
 }
 
 /// An East Asian face's line height and ascent (`compute_line_metrics`) per em.
@@ -1420,10 +1451,23 @@ mod tests {
             let face = Face::parse(font, 0).unwrap();
             face.glyph_hor_advance(ttf_parser::GlyphId(gid)).unwrap()
         };
-        let before = advance(&font, 0);
-        set_advances(&mut font, [(1, 777), (9999, 1)].into_iter());
-        assert_eq!((advance(&font, 0), advance(&font, 1)), (before, 777));
-        set_advances(&mut [0; 3], [(1, 777)].into_iter());
+        // Its seven glyphs' table, shortened to two advances: the other five
+        // glyphs have the second one and a bearing of their own.
+        let (hhea, hmtx) = (244, 408);
+        font[hhea + 35] = 2;
+        for (i, bearing) in (3u16..8).enumerate() {
+            let at = hmtx + 8 + 2 * i;
+            font[at..at + 2].copy_from_slice(&bearing.to_be_bytes());
+        }
+        let (first, last) = (advance(&font, 0), advance(&font, 1));
+        assert_eq!(advance(&font, 6), last);
+        set_advances(&mut font, [(1, 777), (4, 555), (9999, 1)].into_iter());
+        let after = [0, 1, 2, 4, 6].map(|gid| advance(&font, gid));
+        assert_eq!(after, [first, 777, last, 555, last]);
+        let face = Face::parse(&font, 0).unwrap();
+        let bearings = [2, 6].map(|gid| face.glyph_hor_side_bearing(ttf_parser::GlyphId(gid)));
+        assert_eq!(bearings, [Some(3), Some(7)]);
+        set_advances(&mut vec![0; 3], [(1, 777)].into_iter());
     }
 
     #[test]

@@ -424,17 +424,6 @@ fn render_cell_content(
                         hf_sub,
                         behind.as_deref_mut(),
                     );
-                    render_cell_diagrams(
-                        content,
-                        src,
-                        cell_x,
-                        col_w,
-                        cm.left,
-                        para_top + valign_off,
-                        ctx,
-                        &mut tagger,
-                        hf_sub,
-                    );
                 }
                 for fi in para.floating_images.iter().filter(above_shapes) {
                     cell_figure(content, &mut tagger, None, fi.tagging(), |c| {
@@ -580,7 +569,8 @@ fn place_cell_float(
     }
 }
 
-/// Render floating textboxes and connectors anchored to a cell paragraph.
+/// Render a cell paragraph's SmartArt and the textboxes and connectors anchored
+/// to it.
 fn render_cell_floating_shapes(
     content: &mut Content,
     para: &Paragraph,
@@ -599,8 +589,36 @@ fn render_cell_floating_shapes(
     use super::positioning::render_connector;
 
     let sheet = cell_sheet(tagger, hf_sub, ctx);
+    // Inline ones are the text's, below what floats.
+    let mut inline_top = para_top;
+    for diagram in &para.smartart {
+        let x = cell_x + text_inset + para.indent_left;
+        draw_cell_diagram(content, diagram, (x, inline_top), ctx, tagger);
+        inline_top -= diagram.display_height;
+    }
+    // Floating ones are drawn before the first shape stacked above them.
+    let mut floating: Vec<_> = (para.floating_smartart.iter())
+        .filter_map(|diagram| Some((diagram.anchor.as_ref()?, diagram)))
+        .collect();
+    floating.sort_by_key(|(anchor, _)| anchor.z_index);
+    let mut floating = floating.into_iter().peekable();
+    let mut draw_diagrams_below =
+        |z: u64, content: &mut Content, tagger: &mut Option<CellTagger<'_>>| {
+            while let Some((anchor, diagram)) = floating.next_if(|(a, _)| u64::from(a.z_index) < z)
+            {
+                // Placed like the text boxes below.
+                let h_off = match anchor.h_position {
+                    crate::model::HorizontalPosition::Offset(o) => text_inset + o,
+                    p => p.on_page(sheet).place(0.0, col_w, anchor.width.into()),
+                };
+                let y = para_top - anchor.v_position.offset_or_zero();
+                draw_cell_diagram(content, diagram, (cell_x + h_off, y), ctx, tagger);
+            }
+        };
+
     // Positioned relative to the cell column origin and paragraph top.
     for conn in &para.connectors {
+        draw_diagrams_below(conn.z_index.into(), content, tagger);
         let x = conn
             .h_position
             .on_page(sheet)
@@ -627,6 +645,9 @@ fn render_cell_floating_shapes(
         };
         let tb_x = cell_x + h_off;
         let tb_y_top = para_top - tb.v_offset_pt;
+        if !tb.behind_doc {
+            draw_diagrams_below(tb.z_index.into(), content, tagger);
+        }
         let layer = behind.as_deref_mut().filter(|_| tb.behind_doc);
         let mut shape = layer.is_some().then(super::tagging::artifact_content);
         render_simple_textbox(
@@ -645,54 +666,29 @@ fn render_cell_floating_shapes(
             layer.push((tb.z_index, shape));
         }
     }
+    draw_diagrams_below(u64::MAX, content, tagger);
 }
 
-/// A cell paragraph's SmartArt, floating and inline.
-fn render_cell_diagrams(
+/// A diagram in a cell, its top left at `(x, y)`.
+fn draw_cell_diagram(
     content: &mut Content,
-    para: &Paragraph,
-    cell_x: f32,
-    col_w: f32,
-    text_inset: f32,
-    para_top: f32,
+    diagram: &crate::model::SmartArtDiagram,
+    (x, y): (f32, f32),
     ctx: &RenderContext,
     tagger: &mut Option<CellTagger<'_>>,
-    hf_sub: Option<&HfSubstitution>,
 ) {
-    use crate::model::HorizontalPosition;
-
-    let sheet = cell_sheet(tagger, hf_sub, ctx);
-    let mut inline_top = para_top;
-    for diagram in para.floating_smartart.iter().chain(&para.smartart) {
-        let (x, y) = match &diagram.anchor {
-            // Placed like a cell's text boxes.
-            Some(anchor) => {
-                let h_off = match anchor.h_position {
-                    HorizontalPosition::Offset(o) => text_inset + o,
-                    p => p.on_page(sheet).place(0.0, col_w, anchor.width.into()),
-                };
-                let y = para_top - anchor.v_position.offset_or_zero();
-                (cell_x + h_off, y)
-            }
-            None => {
-                let y = inline_top;
-                inline_top -= diagram.display_height;
-                (cell_x + text_inset + para.indent_left, y)
-            }
-        };
-        let alt = super::smartart_alt(std::slice::from_ref(diagram));
-        cell_figure(content, tagger, None, (alt.as_deref(), false), |c| {
-            super::smartart::render_smartart(
-                c,
-                diagram,
-                x,
-                y,
-                ctx.fonts,
-                ctx.smartart_font_key,
-                ctx.smartart_image_names,
-            )
-        });
-    }
+    let alt = super::smartart_alt(std::slice::from_ref(diagram));
+    cell_figure(content, tagger, None, (alt.as_deref(), false), |c| {
+        super::smartart::render_smartart(
+            c,
+            diagram,
+            x,
+            y,
+            ctx.fonts,
+            ctx.smartart_font_key,
+            ctx.smartart_image_names,
+        )
+    });
 }
 
 /// Render a nested table inline within a parent cell at the given cursor position.
@@ -3426,21 +3422,40 @@ mod cell_drawing_tests {
         line.unwrap_or_else(|| panic!("no {text:?} in {lines:?}")).1
     }
 
-    #[test]
-    fn a_cells_diagram_is_drawn() {
+    /// `cell` with a diagram that says "Step".
+    fn diagram_cell(title: &str, container: &str) -> Vec<(String, f32)> {
         let graphic = r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId1" r:lo="rId1" r:qs="rId1" r:cs="rId1"/></a:graphicData></a:graphic>"#;
         let drawing = r#"<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="381000"/></a:xfrm><a:prstGeom prst="rect"/></dsp:spPr><dsp:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1000"/><a:t>Step</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="381000"/></dsp:txXfrm></dsp:sp></dsp:spTree></dsp:drawing>"#;
         let rel = r#"<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="diagrams/drawing1.xml"/>"#;
+        let part = ("word/diagrams/drawing1.xml", drawing.as_bytes().to_vec());
+        cell(title, container, graphic, rel, part)
+    }
+
+    #[test]
+    fn a_cells_diagram_is_drawn() {
         let inline =
             r#"<wp:inline><wp:extent cx="2413000" cy="635000"/><wp:docPr id="1" name="d"/>"#;
         for container in [&anchor(60, "<wp:wrapNone/>"), inline] {
-            let part = ("word/diagrams/drawing1.xml", drawing.as_bytes().to_vec());
-            let lines = cell(TITLE, container, graphic, rel, part);
+            let lines = diagram_cell(TITLE, container);
             let step = baseline(&lines, "Step");
             if container != inline {
                 let below = baseline(&lines, "Title") - step;
                 assert!((50.0..75.0).contains(&below), "{below}");
             }
+        }
+    }
+
+    #[test]
+    fn a_cells_diagram_is_stacked_among_its_text_boxes() {
+        for (box_z, order) in [(0, ["Box", "Step"]), (9, ["Step", "Box"])] {
+            let text_box = format!(
+                r#"<w:drawing><wp:anchor behindDoc="0" layoutInCell="1" relativeHeight="{box_z}"><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>762000</wp:posOffset></wp:positionV><wp:extent cx="1270000" cy="381000"/><wp:wrapNone/><wp:docPr id="2" name="b"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="381000"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#
+            );
+            let lines = diagram_cell(&text_box, &anchor(60, "<wp:wrapNone/>"));
+            let painted: Vec<&str> = (lines.iter().map(|l| l.0.as_str()))
+                .filter(|t| ["Box", "Step"].contains(t))
+                .collect();
+            assert_eq!(painted, order);
         }
     }
 
