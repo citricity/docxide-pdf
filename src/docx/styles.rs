@@ -455,6 +455,8 @@ pub(super) struct TableStyleDef {
     pub(super) conditionals: HashMap<String, TableConditionalFormat>,
     /// `w:tblPr/w:tblCellMar`, top/left/bottom/right, unset sides `None`.
     pub(super) cell_margins: [Option<f32>; 4],
+    /// `w:tblPr/w:tblCellSpacing`.
+    pub(super) cell_spacing: Option<f32>,
     /// `w:tblPr/w:jc`: tables in the style centre or right-align like a
     /// direct jc (issue #145's "Centered table" style).
     pub(super) jc: Option<TableAlignment>,
@@ -899,16 +901,16 @@ pub(super) fn parse_styles<R: Read + Seek>(
             continue;
         }
 
-        // Collect style ID -> display name for all style types (used by STYLEREF)
-        if let Some(id) = style_node.attribute((WML_NS, "styleId"))
-            && let Some(name) = wml_attr(style_node, "name")
-        {
-            style_id_to_name.insert(id.to_string(), name.to_string());
-        }
-
-        let Some(style_id) = style_node.attribute((WML_NS, "styleId")) else {
+        // A style without an id goes by its name (PHPWord writes its character
+        // styles so, and Word applies them).
+        let name = wml_attr(style_node, "name");
+        let Some(style_id) = style_node.attribute((WML_NS, "styleId")).or(name) else {
             continue;
         };
+        // Style ID -> display name for all style types (used by STYLEREF)
+        if let Some(name) = name {
+            style_id_to_name.insert(style_id.to_string(), name.to_string());
+        }
 
         match style_node.attribute((WML_NS, "type")) {
             Some("paragraph") => {
@@ -1133,6 +1135,7 @@ pub(super) fn parse_styles<R: Read + Seek>(
                         base_complex,
                         conditionals,
                         cell_margins,
+                        cell_spacing: super::tables::cell_spacing(wml(style_node, "tblPr")),
                         jc: wml(style_node, "tblPr").and_then(super::tables::table_jc),
                         v_align: wml(style_node, "tcPr").and_then(super::tables::cell_v_align),
                         space_before: style_spacing.and_then(|n| twips_attr(n, "before")),
@@ -1347,6 +1350,20 @@ fn resolve_based_on(styles: &mut HashMap<String, ParagraphStyle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_style_without_an_id_goes_by_its_name() {
+        let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:rStyle w:val="Kop1"/></w:rPr><w:t>Heading</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let styles = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="character"><w:name w:val="Kop1"/><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style></w:styles>"#;
+        let doc = crate::docx::parse_parts(&[
+            ("word/document.xml", document),
+            ("word/styles.xml", styles),
+        ]);
+        let crate::model::Block::Paragraph(p) = &doc.sections[0].blocks[0] else {
+            panic!("expected paragraph")
+        };
+        assert_eq!((p.runs[0].font_size, p.runs[0].bold), (14.0, true));
+    }
 
     #[test]
     fn missing_doc_defaults_take_the_template_ones() {

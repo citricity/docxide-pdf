@@ -58,6 +58,11 @@ pub(super) fn margin_twips(mar: roxmltree::Node, primary: &str, fallback: &str) 
         .and_then(|n| twips_attr(n, "w"))
 }
 
+/// The `w:tblCellSpacing` of a table's, a row's or a table style's properties.
+pub(super) fn cell_spacing(pr: Option<roxmltree::Node>) -> Option<f32> {
+    twips_attr(wml(pr?, "tblCellSpacing")?, "w")
+}
+
 fn merge_cell_margins(mar: roxmltree::Node, base: CellMargins) -> CellMargins {
     CellMargins {
         top: wml(mar, "top")
@@ -482,11 +487,9 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
     let num_rows = tbl_rows.len();
     let num_cols = col_widths.len();
 
-    let cell_spacing = |pr: Option<roxmltree::Node>| {
-        pr.and_then(|pr| wml(pr, "tblCellSpacing"))
-            .and_then(|n| twips_attr(n, "w"))
-    };
-    let table_spacing = cell_spacing(tbl_pr).unwrap_or(0.0);
+    let table_spacing = cell_spacing(tbl_pr)
+        .or_else(|| style_chain().find_map(|s| s.cell_spacing))
+        .unwrap_or(0.0);
     let mut row_spacing = Vec::with_capacity(num_rows);
     let mut rows = Vec::new();
     let table_complex = style_chain()
