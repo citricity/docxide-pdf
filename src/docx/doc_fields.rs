@@ -56,14 +56,24 @@ pub(super) fn double_wide_char_spacing(doc: &mut Document) {
 /// (Word online probe 2026-12-05: header paragraph, cell and run shading,
 /// footer paragraph shading, a 17365D-filled box and a shaded paragraph in a
 /// white box all turn white). ponytail: a gradient box fill counts as none.
+/// Behind them all is the page's colour, where the document shows one. A faint
+/// text shadow takes the same background (`TextShadow::paper`).
 pub(super) fn whiten_auto_text_on_dark(doc: &mut Document) {
     use crate::model::{Block, Paragraph, ShapeFill, Table};
+    let page = doc.page_color;
     fn dark(c: [u8; 3]) -> bool {
         0.299 * f32::from(c[0]) + 0.587 * f32::from(c[1]) + 0.114 * f32::from(c[2]) < 59.5
     }
-    fn para(p: &mut Paragraph, behind: Option<[u8; 3]>) {
+    type Color = Option<[u8; 3]>;
+    fn para(p: &mut Paragraph, behind: Color, page: Color) {
         let behind = p.shading.or(behind);
+        if p.list_label_color.is_none() && behind.is_some_and(dark) {
+            p.list_label_color = Some([255; 3]);
+        }
         for run in &mut p.runs {
+            if let (Some(shadow), Some(paper)) = (&mut run.text_shadow, run.shading.or(behind)) {
+                shadow.paper = paper;
+            }
             if (run.color.is_none() || run.auto_color) && run.shading.or(behind).is_some_and(dark) {
                 run.color = Some([255, 255, 255]);
             }
@@ -71,31 +81,32 @@ pub(super) fn whiten_auto_text_on_dark(doc: &mut Document) {
         for tb in &mut p.textboxes {
             let fill = match tb.fill {
                 Some(ShapeFill::Solid(c)) => Some(c),
-                _ => None,
+                Some(_) => None,
+                None => page,
             };
             for q in &mut tb.paragraphs {
-                para(q, fill);
+                para(q, fill, page);
             }
             for (_, t) in &mut tb.tables {
-                table(t, fill);
+                table(t, fill, page);
             }
         }
     }
-    fn table(t: &mut Table, behind: Option<[u8; 3]>) {
+    fn table(t: &mut Table, behind: Color, page: Color) {
         for cell in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
-            walk(&mut cell.content, cell.shading.or(behind));
+            walk(&mut cell.content, cell.shading.or(behind), page);
         }
     }
-    fn walk(blocks: &mut [Block], behind: Option<[u8; 3]>) {
+    fn walk(blocks: &mut [Block], behind: Color, page: Color) {
         for block in blocks {
             match block {
-                Block::Paragraph(p) => para(p, behind),
-                Block::Table(t) => table(t, behind),
+                Block::Paragraph(p) => para(p, behind, page),
+                Block::Table(t) => table(t, behind, page),
             }
         }
     }
     for section in &mut doc.sections {
-        walk(&mut section.blocks, None);
+        walk(&mut section.blocks, page, page);
         let sp = &mut section.properties;
         for hf in [
             &mut sp.header_default,
@@ -108,7 +119,12 @@ pub(super) fn whiten_auto_text_on_dark(doc: &mut Document) {
         .into_iter()
         .flatten()
         {
-            walk(&mut hf.blocks, None);
+            walk(&mut hf.blocks, page, page);
+        }
+    }
+    for note in (doc.footnotes.values_mut()).chain(doc.endnotes.values_mut()) {
+        for p in &mut note.paragraphs {
+            para(p, page, page);
         }
     }
 }

@@ -2725,8 +2725,16 @@ pub(super) mod tests {
 
     #[test]
     fn a_watermark_is_text_stretched_over_its_box() {
-        let runs = header_wordart_runs(
-            r##"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:300pt;height:60pt" fillcolor="silver" stroked="f"><v:textpath style="font-family:&quot;Arial&quot;;font-size:1pt" string="Pen hallow"/></v:shape></w:pict></w:r></w:p>"##,
+        // Tahoma has a stand-in's glyphs with its own widths where missing.
+        for font in ["Arial", "Tahoma"] {
+            watermark_fills_its_box(font);
+        }
+    }
+
+    fn watermark_fills_its_box(font: &str) {
+        let runs = header_wordart_runs(&
+            r##"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:300pt;height:60pt" fillcolor="silver" stroked="f"><v:textpath style="font-family:&quot;Arial&quot;;font-size:1pt" string="Pen hallow"/></v:shape></w:pict></w:r></w:p>"##
+            .replace("Arial", font),
         );
         let [run] = runs.as_slice() else {
             panic!("one run, not {}", runs.len());
@@ -2737,6 +2745,9 @@ pub(super) mod tests {
         let [a, b, c, d, x, _] = run.matrix;
         assert!(a > 40.0 && d > 40.0 && b == 0.0 && c.abs() < 1e-3);
         assert!((x - 72.0).abs() < 0.01, "from the box's left edge: {x}");
+        let last = run.glyphs.last().unwrap();
+        let width = a * (last.x + last.advance / 1000.0 * run.size);
+        assert!((width - 300.0).abs() < 1.0, "{font}: {width}pt wide");
     }
 
     #[test]

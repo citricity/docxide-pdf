@@ -828,12 +828,21 @@ pub(super) fn compute_row_layouts(
                                         // its full width, and meets the lines and
                                         // paragraphs level with it (a leaflet's
                                         // one-line headings above their pictures).
+                                        // ponytail: one with its room on the left (a
+                                        // picture at the cell's right edge) narrows no
+                                        // line, as lines here only start further in.
                                         VerticalPosition::Offset(o) if o - fi.dist_top >= line_h => {
+                                            let strip = cell_text_w - indent;
+                                            if strip < MIN_NESTED_FLOAT_STRIP
+                                                && left_edge - fi.dist_left >= MIN_NESTED_FLOAT_STRIP
+                                            {
+                                                continue;
+                                            }
                                             let top = para_top + o;
                                             floats.push(CellFloat {
                                                 top: top - fi.dist_top,
                                                 bottom: top + fi.image.display_height + fi.dist_bottom,
-                                                strip: cell_text_w - indent,
+                                                strip,
                                                 text_indent: indent,
                                             });
                                         }
@@ -847,13 +856,51 @@ pub(super) fn compute_row_layouts(
                                     .into_iter()
                                     .map(|indent| (indent - float_indent_left).max(0.0))
                                     .collect();
-                                // ponytail: tabbed lines take no per-line widths, so
-                                // a tabbed paragraph stays indented throughout.
-                                let float_indent_left = if !beside_indents.is_empty() && runs.iter().any(|r| r.is_tab) {
-                                    float_indent_left + std::mem::take(&mut beside_indents)[0]
-                                } else {
-                                    float_indent_left
+                                let has_tabs = runs.iter().any(|r| r.is_tab);
+                                let inline_images = super::layout::run_image_map(runs, ctx.table_cell_image_names);
+                                let inline_effects = super::layout::run_image_map(runs, ctx.effect_table_names);
+                                // Match the rendering's first_line_hanging: when a
+                                // list label is present, the label is drawn separately
+                                // and the text starts at indent_left, so the first
+                                // line has no extra hanging width.
+                                let hanging = super::list_label::text_hanging(para, ctx.default_tab_stop, ctx.fonts);
+                                let text_w = |float_indent: f32| {
+                                    (cell_text_w - para.indent_left - para.indent_right - float_indent).max(0.0)
                                 };
+                                let tabbed_lines = |float_indent: f32| {
+                                    // Tab stops count from the start edge, the
+                                    // right one under w:bidi.
+                                    let (start_indent, end_indent) = if para.bidi {
+                                        (para.indent_right, para.indent_left)
+                                    } else {
+                                        (para.indent_left, para.indent_right)
+                                    };
+                                    build_tabbed_line(
+                                        runs,
+                                        ctx.fonts,
+                                        &para.tab_stops,
+                                        start_indent,
+                                        text_w(float_indent),
+                                        end_indent,
+                                        hanging,
+                                        &inline_images,
+                                        &inline_effects,
+                                        ctx.default_tab_stop,
+                                        &[],
+                                        ctx.compat_mode,
+                                        ctx.cjk(false, para),
+                                    )
+                                };
+                                // ponytail: tabbed lines take no per-line widths, so
+                                // a tabbed paragraph is indented throughout, unless
+                                // it ends above the float.
+                                if has_tabs && !beside_indents.is_empty() {
+                                    let beside = std::mem::take(&mut beside_indents);
+                                    let above = beside.iter().take_while(|&&i| i == 0.0).count();
+                                    if above == 0 || tabbed_lines(float_indent_left).len() > above {
+                                        float_indent_left += beside.into_iter().fold(0.0, f32::max);
+                                    }
+                                }
 
                                 // An inline-image paragraph whose only other run
                                 // is a trailing line break (Word's logo-in-cell
@@ -868,43 +915,10 @@ pub(super) fn compute_row_layouts(
                                     && block_idx == block_count - 1
                                     && para_content_h == 0.0
                                     && is_text_empty(runs);
-                                // Match the rendering's first_line_hanging: when a
-                                // list label is present, the label is drawn separately
-                                // and the text starts at indent_left, so the first
-                                // line has no extra hanging width.
-                                let hanging = super::list_label::text_hanging(para, ctx.default_tab_stop, ctx.fonts);
                                 let lines = if !is_text_empty(runs) && !image_only {
-                                    let para_text_w = (cell_text_w
-                                        - para.indent_left
-                                        - para.indent_right
-                                        - float_indent_left)
-                                        .max(0.0);
-                                    let has_tabs = runs.iter().any(|r| r.is_tab);
-                                    let inline_images = super::layout::run_image_map(runs, ctx.table_cell_image_names);
-                                    let inline_effects = super::layout::run_image_map(runs, ctx.effect_table_names);
+                                    let para_text_w = text_w(float_indent_left);
                                     let mut lines = if has_tabs {
-                                        // Tab stops count from the start edge, the
-                                        // right one under w:bidi.
-                                        let (start_indent, end_indent) = if para.bidi {
-                                            (para.indent_right, para.indent_left)
-                                        } else {
-                                            (para.indent_left, para.indent_right)
-                                        };
-                                        build_tabbed_line(
-                                            runs,
-                                            ctx.fonts,
-                                            &para.tab_stops,
-                                            start_indent,
-                                            para_text_w,
-                                            end_indent,
-                                            hanging,
-                                            &inline_images,
-                                            &inline_effects,
-                                            ctx.default_tab_stop,
-                                            &[],
-                                            ctx.compat_mode,
-                                            ctx.cjk(false, para),
-                                        )
+                                        tabbed_lines(float_indent_left)
                                     } else {
                                         let beside_widths: Vec<f32> = beside_indents
                                             .iter()

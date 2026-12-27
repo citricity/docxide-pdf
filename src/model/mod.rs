@@ -1293,17 +1293,22 @@ pub struct TextShadow {
     /// Legacy emboss/imprint: Word leaves the gray copy on the pen position,
     /// moves the face by -offset and draws a black copy at -2 × offset.
     pub relief: bool,
+    /// What the text stands on: the run's, paragraph's, cell's or box's fill
+    /// or the page's colour (`docx::doc_fields::whiten_auto_text_on_dark`).
+    pub paper: [u8; 3],
 }
 
 impl TextShadow {
-    /// The colour a sharp copy takes to look as dark on white as Word's
-    /// see-through, blurred one.
+    /// The colour a sharp copy takes to look on its paper as Word's
+    /// see-through, blurred one does.
     /// ponytail: one flat tint; draw the blur itself when a page needs it.
     pub fn color_on_paper(&self) -> [u8; 3] {
         let spread = (2.0 / self.blur_pt.max(2.0)).min(1.0);
         let ink = (self.alpha * spread).clamp(0.0, 1.0);
-        self.color
-            .map(|c| (255.0 - (255.0 - f32::from(c)) * ink).round() as u8)
+        std::array::from_fn(|i| {
+            let (paper, color) = (f32::from(self.paper[i]), f32::from(self.color[i]));
+            (paper + (color - paper) * ink).round() as u8
+        })
     }
 }
 
@@ -1320,6 +1325,7 @@ impl Default for TextShadow {
             scale: (1.0, 1.0),
             anchor: (0.5, 1.0),
             relief: false,
+            paper: [255; 3],
         }
     }
 }

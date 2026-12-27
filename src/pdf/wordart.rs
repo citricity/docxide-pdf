@@ -597,18 +597,22 @@ pub(super) fn render_wordart(
 ) -> Option<WordArtText> {
     let (info, font_data, face_index) = prepare(tb, seen_fonts)?;
     let face = ttf_parser::Face::parse(&font_data, face_index).ok()?;
-    // The PDF has the outlines' own face to set the text in.
-    let as_text = seen_fonts.get(&info.font_key).is_some_and(|e| {
-        e.font_source.is_some()
-            && info
-                .total_text
-                .chars()
-                .all(|c| e.char_to_gid.as_ref().is_some_and(|m| m.contains_key(&c)))
-    });
-    render_warped(tb, &info, &face, content, rect, paint, as_text).or_else(|| {
+    // The PDF's font of the outlines' own face.
+    let set_in = seen_fonts
+        .get(&info.font_key)
+        .filter(|e| e.font_source.is_some());
+    render_warped(tb, &info, &face, set_in, content, rect, paint).or_else(|| {
         let (x, top, w) = on_path?;
-        render_on_path(tb, &info, &face, content, x, top, w)
+        render_on_path(tb, &info, &face, set_in, content, x, top, w)
     })
+}
+
+/// Whether the PDF font draws `ch` itself.
+fn has_char(entry: &FontEntry, ch: char) -> bool {
+    entry
+        .char_to_gid
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&ch))
 }
 
 /// The ink box of `char_advances` set on one baseline from x = 0, in points
@@ -645,17 +649,18 @@ fn render_warped(
     tb: &Textbox,
     info: &WordArtTextInfo,
     face: &ttf_parser::Face,
+    set_in: Option<&FontEntry>,
     content: &mut Content,
     rect: WarpRect,
     paint: WarpPaint,
-    as_text: bool,
 ) -> Option<WordArtText> {
     let warp = tb.text_warp.as_ref()?;
 
     let units_per_em = face.units_per_em() as f64;
     let scale = info.font_size as f64 / units_per_em;
 
-    let char_advances = compute_char_advances(face, &info.total_text, scale);
+    let char_advances =
+        compute_char_advances(face, set_in, &info.total_text, info.font_size as f64);
     let total_advance: f64 = char_advances.iter().map(|(_, a)| a).sum();
 
     // VML `fitshape` maps the advance width and a box from the descender up
@@ -729,7 +734,7 @@ fn render_warped(
         .collect::<Vec<_>>();
     // Text a viewer can select is text a redaction can take out, where an
     // outline would stay behind its box. Shadows and gradients paint outlines.
-    if as_text
+    if set_in.is_some_and(|e| info.total_text.chars().all(|c| has_char(e, c)))
         && top_boundary.is_level()
         && bottom_boundary.is_level()
         && find_text_shadow(tb).is_none()
@@ -946,6 +951,7 @@ fn render_on_path(
     tb: &Textbox,
     info: &WordArtTextInfo,
     face: &ttf_parser::Face,
+    set_in: Option<&FontEntry>,
     content: &mut Content,
     tb_x: f32,
     tb_y_top: f32,
@@ -956,7 +962,8 @@ fn render_on_path(
     let units_per_em = face.units_per_em() as f64;
     let scale = info.font_size as f64 / units_per_em;
 
-    let char_advances = compute_char_advances(face, &info.total_text, scale);
+    let char_advances =
+        compute_char_advances(face, set_in, &info.total_text, info.font_size as f64);
     let total_advance: f64 = char_advances.iter().map(|(_, a)| a).sum();
 
     let def = geometry::text_warp_definitions::lookup_text_warp(&warp.preset)?;
@@ -1034,14 +1041,27 @@ fn render_on_path(
 // Private helpers
 // ---------------------------------------------------------------------------
 
-fn compute_char_advances(face: &ttf_parser::Face, text: &str, scale: f64) -> Vec<(char, f64)> {
+/// The text's advances in points at the text's own size: those of `set_in`,
+/// the PDF font (a stand-in is embedded with the missing font's widths), else
+/// the face's own.
+fn compute_char_advances(
+    face: &ttf_parser::Face,
+    set_in: Option<&FontEntry>,
+    text: &str,
+    font_size: f64,
+) -> Vec<(char, f64)> {
+    let scale = font_size / face.units_per_em() as f64;
     text.chars()
         .map(|ch| {
-            let adv = face
-                .glyph_index(ch)
-                .and_then(|gid| face.glyph_hor_advance(gid))
-                .unwrap_or(0) as f64
-                * scale;
+            let adv = match set_in.filter(|e| has_char(e, ch)) {
+                Some(entry) => entry.char_width_1000(ch) as f64 / 1000.0 * font_size,
+                None => {
+                    face.glyph_index(ch)
+                        .and_then(|gid| face.glyph_hor_advance(gid))
+                        .unwrap_or(0) as f64
+                        * scale
+                }
+            };
             (ch, adv)
         })
         .collect()

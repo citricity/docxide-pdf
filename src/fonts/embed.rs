@@ -1434,6 +1434,8 @@ mod tests {
         let width = |c| verdana.width_1000(c).unwrap();
         assert!((width('i') - 274.4).abs() < 0.1, "{}", width('i'));
         assert!((width('W') - 988.8).abs() < 0.1, "{}", width('W'));
+        assert!(verdana.width_1000('ж').is_some_and(|w| w > 700.0));
+        assert!(verdana.width_1000('ω').is_some_and(|w| w > 700.0));
         assert_eq!(verdana.width_1000('漢'), None);
         // Tahoma has no italic: Word slants the upright face. Aptos has a
         // bold, which is not in the table.

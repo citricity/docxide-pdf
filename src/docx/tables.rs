@@ -856,7 +856,13 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                     // A list label is written in the mark's formatting: Word
                     // numbers a 10pt table style's cells in 10pt.
                     let mut mark = super::runs::paragraph_mark_run(ppr, para_style, ctx);
+                    let mark_size = mark.font_size;
                     table_style_text(&mut mark);
+                    // A right-to-left paragraph's mark has its complex-script
+                    // size (`paragraph_mark_run`), not the style's Latin one.
+                    if super::paragraph::paragraph_bidi(ppr, para_style, ctx) {
+                        mark.font_size = mark_size;
+                    }
                     let numbering = parse_list_info(
                         num_pr,
                         style_num,
@@ -1098,6 +1104,30 @@ fn fit_cell_text(blocks: &mut [Block]) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_right_to_left_mark_keeps_its_complex_script_size_in_a_styled_table() {
+        const NS: &str =
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let document = format!(
+            r#"<w:document {NS}><w:body><w:tbl><w:tblPr><w:tblStyle w:val="T"/></w:tblPr><w:tr><w:tc><w:p><w:pPr><w:bidi/></w:pPr></w:p><w:p/></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>"#
+        );
+        let styles = format!(
+            r#"<w:styles {NS}><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/><w:szCs w:val="32"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="table" w:styleId="T"><w:rPr><w:sz w:val="20"/></w:rPr></w:style></w:styles>"#
+        );
+        let doc = crate::docx::parse_parts(&[
+            ("word/document.xml", document.as_str()),
+            ("word/styles.xml", styles.as_str()),
+        ]);
+        let Block::Table(table) = &doc.sections[0].blocks[0] else {
+            panic!("expected table")
+        };
+        let marks: Vec<_> = table
+            .all_paragraphs()
+            .map(|p| p.paragraph_mark_font_size)
+            .collect();
+        assert_eq!(marks, [Some(16.0), Some(10.0)]);
+    }
 
     #[test]
     fn a_list_label_takes_the_table_styles_text() {

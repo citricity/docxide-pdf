@@ -3380,15 +3380,17 @@ mod cell_drawing_tests {
     const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
     const RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
-    /// The baselines of a one-cell table: `graphic`, then "Title", then "after".
+    /// The baselines of a one-cell table: `graphic` with the run content
+    /// `title` in its paragraph, then "after".
     fn cell(
+        title: &str,
         container: &str,
         graphic: &str,
         rel: &str,
         part: (&str, Vec<u8>),
     ) -> Vec<(String, f32)> {
         let document = format!(
-            r#"<w:document {NS}><w:body><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:drawing>{container}{graphic}{}</w:drawing></w:r><w:r><w:t>Title</w:t></w:r></w:p><w:p><w:r><w:t>after</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/><w:sectPr/></w:body></w:document>"#,
+            r#"<w:document {NS}><w:body><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:drawing>{container}{graphic}{}</w:drawing></w:r><w:r>{title}</w:r></w:p><w:p><w:r><w:t>after</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/><w:sectPr/></w:body></w:document>"#,
             if container.contains("<wp:anchor") {
                 "</wp:anchor>"
             } else {
@@ -3406,9 +3408,16 @@ mod cell_drawing_tests {
     }
 
     fn anchor(top_pt: i32, wrap: &str) -> String {
+        anchor_at((0, top_pt), 190, wrap)
+    }
+
+    /// A drawing 50pt tall and `w` wide, at `(x, y)` from its paragraph.
+    fn anchor_at((x, y): (i32, i32), w: i32, wrap: &str) -> String {
         format!(
-            r#"<wp:anchor behindDoc="0" layoutInCell="1" relativeHeight="1"><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="2413000" cy="635000"/>{wrap}<wp:docPr id="1" name="d"/>"#,
-            top_pt * 12700
+            r#"<wp:anchor behindDoc="0" layoutInCell="1" relativeHeight="1"><wp:positionH relativeFrom="column"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{}" cy="635000"/>{wrap}<wp:docPr id="1" name="d"/>"#,
+            x * 12700,
+            y * 12700,
+            w * 12700
         )
     }
 
@@ -3426,7 +3435,7 @@ mod cell_drawing_tests {
             r#"<wp:inline><wp:extent cx="2413000" cy="635000"/><wp:docPr id="1" name="d"/>"#;
         for container in [&anchor(60, "<wp:wrapNone/>"), inline] {
             let part = ("word/diagrams/drawing1.xml", drawing.as_bytes().to_vec());
-            let lines = cell(container, graphic, rel, part);
+            let lines = cell(TITLE, container, graphic, rel, part);
             let step = baseline(&lines, "Step");
             if container != inline {
                 let below = baseline(&lines, "Title") - step;
@@ -3435,8 +3444,7 @@ mod cell_drawing_tests {
         }
     }
 
-    #[test]
-    fn a_picture_below_a_cells_line_leaves_it_whole() {
+    fn picture_cell(title: &str, container: &str) -> Vec<(String, f32)> {
         let graphic = r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId1"/><a:stretch/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic>"#;
         let rel =
             format!(r#"<Relationship Id="rId1" Type="{RELS}/image" Target="media/image1.png"/>"#);
@@ -3444,14 +3452,49 @@ mod cell_drawing_tests {
         image::RgbImage::new(8, 8)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
+        cell(
+            title,
+            container,
+            graphic,
+            &rel,
+            ("word/media/image1.png", png),
+        )
+    }
+
+    const TITLE: &str = "<w:t>Title</w:t>";
+    const SQUARE: &str = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+
+    #[test]
+    fn a_picture_below_a_cells_line_leaves_it_whole() {
         // 190pt of the cell's 200pt: no room beside it.
-        let container = anchor(20, r#"<wp:wrapSquare wrapText="bothSides"/>"#);
-        let part = ("word/media/image1.png", png);
-        let lines = cell(&container, graphic, &rel, part);
+        let lines = picture_cell(TITLE, &anchor(20, SQUARE));
         let below = baseline(&lines, "Title") - baseline(&lines, "after");
         assert!(
             (55.0..80.0).contains(&below),
             "after goes under the picture: {below}"
         );
+    }
+
+    #[test]
+    fn tabbed_text_keeps_clear_of_its_lower_picture() {
+        // The lines above "after", beside an 80pt picture under the first.
+        let lines = |title: &str, wrap: &str| {
+            let lines = picture_cell(title, &anchor_at((0, 20), 80, wrap));
+            let mut ys: Vec<f32> = lines.iter().map(|l| l.1).collect();
+            ys.dedup();
+            ys.len() - 1
+        };
+        let one = "<w:t>a</w:t><w:tab/><w:t>b</w:t>";
+        assert_eq!((lines(one, SQUARE), lines(one, "<wp:wrapNone/>")), (1, 1));
+        let words = "word ".repeat(18);
+        let long = format!("<w:t>a</w:t><w:tab/><w:t>{words}</w:t>");
+        assert!(lines(&long, SQUARE) > lines(&long, "<wp:wrapNone/>"));
+    }
+
+    #[test]
+    fn text_stays_left_of_a_picture_at_a_cells_right_edge() {
+        let lines = picture_cell(TITLE, &anchor_at((145, 20), 40, SQUARE));
+        let below = baseline(&lines, "Title") - baseline(&lines, "after");
+        assert!((5.0..30.0).contains(&below), "{below}");
     }
 }

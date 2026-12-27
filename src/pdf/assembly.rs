@@ -496,6 +496,7 @@ pub(super) fn assemble_pdf_pages(
         }
 
         let mut combined: Vec<u8> = Vec::new();
+        let mut background_recorded = None;
         if let Some(color) = doc.page_color {
             let mut fill = Content::new();
             fill.save_state();
@@ -503,6 +504,7 @@ pub(super) fn assemble_pdf_pages(
             fill.rect(0.0, 0.0, sp.page_width, sp.page_height)
                 .fill_nonzero()
                 .restore_state();
+            background_recorded = Some(fill.take_recording());
             let fill = fill.finish();
             super::tagging::wrap_artifact(&mut combined, fill.as_slice(), false);
             combined.push(b'\n');
@@ -557,6 +559,7 @@ pub(super) fn assemble_pdf_pages(
             recorded_pages.push(RecordedPage {
                 width: sp.page_width,
                 height: sp.page_height,
+                background: background_recorded,
                 header_footer: hf_recorded,
                 borders: borders_recorded,
                 zoom: has_any_comments.then_some([zoom, 0.0, 0.0, zoom, zoom_tx, zoom_ty]),
