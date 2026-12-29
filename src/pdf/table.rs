@@ -22,7 +22,7 @@ use super::layout::{
     LinkAnnotation, LinkTagger, RenderOpts, encode_text_for_pdf, render_paragraph_lines,
 };
 use super::table_columns::{
-    apply_pct_width, auto_fit_columns, autofit_min_widths, cell_span_width, cell_x_offset,
+    apply_table_width, auto_fit_columns, autofit_min_widths, cell_span_width, cell_x_offset,
     fixed_columns, min_content_widths, squeeze_floor_widths, squeeze_to_width,
 };
 use super::table_layout::{
@@ -415,7 +415,7 @@ fn render_cell_content(
                         cell_x,
                         col_w,
                         cm.left,
-                        para_top + valign_off,
+                        cell_shape_top(para_top, sb, para.continuation_space_before) + valign_off,
                         ctx,
                         gradient_specs,
                         change_bars,
@@ -569,6 +569,40 @@ fn place_cell_float(
     }
 }
 
+/// Where a cell paragraph's shapes hang from, `para_top` being the top of
+/// the `gap` above its first line: above its own space before only, as in
+/// the body (`ParaAnchor`). The part of the gap that is the previous
+/// paragraph's space after stays above them (essential_records_questionnaire:
+/// a line 10.25pt below a paragraph with 6pt before, after one with 6pt
+/// after, lies 10.25pt below the line top in Word, at 173.94pt; counted from
+/// the gap's top it was 6pt high).
+fn cell_shape_top(para_top: f32, gap: f32, own_before: f32) -> f32 {
+    para_top - gap + gap.min(own_before)
+}
+
+/// Left edge of a line shape `width` wide anchored in the cell `(x, width)`.
+/// Like a picture's or a text box's, its margin or column offset counts from
+/// where the cell's text starts, `text_inset` inside the cell
+/// (essential_records_questionnaire: a 468pt line at column offset 0 in a
+/// cell with 5.4pt padding runs 77.7..545.6pt in Word, from the cell's text
+/// at 77.8pt and out past the table's right edge at 540pt).
+fn cell_connector_x(
+    pos: crate::model::HorizontalPosition,
+    from: crate::model::HRelativeFrom,
+    (cell_x, col_w): (f32, f32),
+    text_inset: f32,
+    width: f32,
+) -> f32 {
+    match pos {
+        crate::model::HorizontalPosition::Offset(o)
+            if from != crate::model::HRelativeFrom::Page =>
+        {
+            cell_x + text_inset + o
+        }
+        p => p.place(cell_x, col_w, width.into()),
+    }
+}
+
 /// Render a cell paragraph's SmartArt and the textboxes and connectors anchored
 /// to it.
 fn render_cell_floating_shapes(
@@ -619,10 +653,13 @@ fn render_cell_floating_shapes(
     // Positioned relative to the cell column origin and paragraph top.
     for conn in &para.connectors {
         draw_diagrams_below(conn.z_index.into(), content, tagger);
-        let x = conn
-            .h_position
-            .on_page(sheet)
-            .place(cell_x, col_w, conn.width.into());
+        let x = cell_connector_x(
+            conn.h_position.on_page(sheet),
+            conn.h_relative_from,
+            (cell_x, col_w),
+            text_inset,
+            conn.width,
+        );
         render_connector(
             conn,
             content,
@@ -1810,6 +1847,18 @@ fn render_partial_row(
     bottoms
 }
 
+/// How far the border that closes a page under `row` reaches below the
+/// row's bottom edge: the table's bottom border band, less the half of the
+/// row's own bottom band that its height already holds.
+fn page_end_extra(row: &TableRow) -> f32 {
+    let band = row
+        .cells
+        .iter()
+        .map(|c| c.borders.page_bottom.band())
+        .fold(0.0f32, f32::max);
+    (band - super::table_layout::row_half_bands(row).1).max(0.0)
+}
+
 /// How far a row under a repeated header moves down from the header's
 /// bottom edge. Compat 14 and older move it by the part of the header's
 /// bottom band its own top band does not cover, so it lies as the first body
@@ -2064,7 +2113,7 @@ pub(super) fn resolved_col_widths(
             table.autofit_overhang(ctx.compat_mode),
         )
     };
-    apply_pct_width(table, ctx.fonts, &mut col_widths, fit_w, ctx.compat_mode);
+    apply_table_width(table, ctx.fonts, &mut col_widths, fit_w, ctx.compat_mode);
     col_widths
 }
 
@@ -2228,7 +2277,8 @@ pub(super) fn render_table(
             pb.retire_passed_float_zones();
         }
     }
-    pb.slot_top -= outer_band(table.rows.first(), true) / 2.0;
+    let top_half_band = outer_band(table.rows.first(), true) / 2.0;
+    pb.slot_top -= top_half_band;
     pb.keep_pending_first_page(cursor_before);
 
     // Count contiguous header rows from the start of the table (per OOXML spec,
@@ -2337,12 +2387,23 @@ pub(super) fn render_table(
         let mut starts = vec![CellCursor::default(); ncells];
         // A page that follows one nothing fitted on must take something.
         let mut force = false;
+        let end_extra = page_end_extra(row);
         loop {
             let continued = starts.iter().any(|s| *s != CELL_START);
             // A continued row under the header too (hdrprobe f/g), measured
             // with it so the chunk still ends inside the page.
             let header_gap = repeated_header_gap(pb, row, ctx, continued);
-            let avail = pb.slot_top - header_gap.max(0.0) - *emb;
+            // What a chunk keeps on the page must leave room for the band
+            // that closes the page under it, as a whole row must
+            // (finnish_event_rescue_plan_template p7: a third 12.65pt line
+            // would end 0.21pt above the bottom margin, its 0.5pt rule
+            // 0.04pt past it, and Word carries the line over; so do
+            // italian_academic_cv_form p2, romanian_quality_evaluation_strategy
+            // p17 and stem_partnerships_guide p5 with 0.01 to 0.1pt left,
+            // while the borderless cell-paragraph-bottom-split-cell keeps a
+            // line with 0.03pt left).
+            let floor = *emb + end_extra;
+            let avail = pb.slot_top - header_gap.max(0.0) - floor;
             let mut ends = Vec::with_capacity(ncells);
             let mut all_done = true;
 
@@ -2389,7 +2450,7 @@ pub(super) fn render_table(
                 &ends,
                 ri,
                 Some(&mut pb.behind_shapes),
-                *emb,
+                floor,
                 edges,
             );
             move_cell_comment_anchors(ctx, &mut pb.comment_anchors);
@@ -2480,7 +2541,8 @@ pub(super) fn render_table(
             // the offset position; the flow cursor is restored to the un-offset
             // bottom afterwards so following content is unaffected.
             flushed_page_top = Some(pb.slot_top);
-            pb.slot_top = hoisted_top(pb.slot_top, text_anchor_offset, sp.page_height);
+            pb.slot_top =
+                hoisted_top(pb.slot_top, text_anchor_offset, sp.page_height) - top_half_band;
         }
     }
 
@@ -2519,14 +2581,7 @@ pub(super) fn render_table(
         // it, the table's bottom border (Word online probe dbl6: 2.25pt
         // double outer borders keep a row off a page its 0.5pt inside rule
         // left room for).
-        let page_bottom_band = row
-            .cells
-            .iter()
-            .map(|c| c.borders.page_bottom.band())
-            .fold(0.0f32, f32::max);
-        let page_end_extra =
-            (page_bottom_band - super::table_layout::row_half_bands(row).1).max(0.0);
-        let eff_bottom = *effective_margin_bottom + row_fn_extra + page_end_extra;
+        let eff_bottom = *effective_margin_bottom + row_fn_extra + page_end_extra(row);
         let at_page_top = (pb.slot_top - eff_top).abs() < 1.0;
         let available_h = if placed_whole {
             f32::INFINITY
@@ -2692,6 +2747,16 @@ pub(super) fn render_table(
                 }
             }
             flush_and_render_headers(pb, ri, effective_margin_bottom);
+            // A table moved whole starts below its top band here too:
+            // romanian_candidate_declaration_form_f2's 2.25pt band fills
+            // 36.00-38.25 under a 36pt margin on pages 2 and 3 as on page 1
+            // (0.5 to 1pt ones in arizona, lithuanian, karelia, go_math). A
+            // floating one keeps its tblpY below the anchor that moves with it:
+            // section-first-page-floating-table's one twip puts its rule on the
+            // next quarter point.
+            if ri == 0 {
+                pb.slot_top -= top_half_band + text_anchor_offset.max(0.0);
+            }
             // After flushing + rendering header rows, re-check if the row
             // fits on the fresh page.  If repeating headers consumed enough
             // space that the row no longer fits, split it across pages
@@ -2741,6 +2806,8 @@ pub(super) fn render_table(
                 &merge_spans,
             );
         }
+
+        pb.count_lines(1);
 
         // Register footnotes from this row and reserve space for them. Notes
         // the row leaves no room for go to the next page (Word examples: a
@@ -2900,7 +2967,7 @@ pub(super) fn hf_col_widths(table: &Table, ctx: &RenderContext, content_w: f32) 
         Some(content_w),
         table.autofit_overhang(ctx.compat_mode),
     );
-    apply_pct_width(
+    apply_table_width(
         table,
         ctx.fonts,
         &mut col_widths,
@@ -3049,7 +3116,7 @@ impl<'t> TextboxTable<'t> {
             }
             widths
         };
-        apply_pct_width(table, ctx.fonts, &mut col_widths, area_w, ctx.compat_mode);
+        apply_table_width(table, ctx.fonts, &mut col_widths, area_w, ctx.compat_mode);
         let rows = compute_row_layouts(table, &col_widths, ctx, hf_sub);
         Self {
             table,
@@ -3136,10 +3203,130 @@ mod floating_nested_visibility_tests {
     use super::*;
 
     #[test]
+    fn cell_shapes_hang_from_above_their_own_space_before() {
+        // essential_records_questionnaire: 6pt before after 6pt after, the
+        // gap is all the previous paragraph's (PDF y, up).
+        assert_eq!(cell_shape_top(634.25, 6.0, 0.0), 628.25);
+        // 18pt before after 6pt after: 12pt of the gap is the paragraph's.
+        assert_eq!(cell_shape_top(640.25, 18.0, 12.0), 634.25);
+        // A cell's first paragraph, and one that opens a page with what is
+        // left of its space before, own the whole gap.
+        assert_eq!(cell_shape_top(700.0, 6.0, 6.0), 700.0);
+    }
+
+    #[test]
+    fn a_cell_line_offset_counts_from_the_cell_text() {
+        use crate::model::{HRelativeFrom, HorizontalPosition};
+        // essential_records_questionnaire: cell at 72.3pt, 5.4pt padding.
+        let x = |pos, from| cell_connector_x(pos, from, (72.3, 467.5), 5.4, 468.0);
+        let at = |o| HorizontalPosition::Offset(o);
+        assert!((x(at(0.0), HRelativeFrom::Column) - 77.7).abs() < 1e-3);
+        assert!((x(at(6.0), HRelativeFrom::Margin) - 83.7).abs() < 1e-3);
+        // A page offset and an alignment keep the cell's edge.
+        assert!((x(at(6.0), HRelativeFrom::Page) - 78.3).abs() < 1e-3);
+        assert!((x(HorizontalPosition::AlignLeft, HRelativeFrom::Column) - 72.3).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_split_rows_chunk_leaves_room_for_the_band_that_closes_its_page() {
+        let extra = |borders: &str| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblPr><w:tblBorders>{borders}</w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:p/></w:body></w:document>"#
+            );
+            let doc = crate::docx::parse_document_xml(&xml);
+            let crate::model::Block::Table(table) = &doc.sections[0].blocks[0] else {
+                panic!("expected table")
+            };
+            page_end_extra(&table.rows[0])
+        };
+        let rule =
+            |edge: &str, val: &str, sz: u32| format!(r#"<w:{edge} w:val="{val}" w:sz="{sz}"/>"#);
+        let inside = rule("insideH", "single", 4);
+        // The 0.5pt rule that closes the page: half of it is in the row.
+        let single = rule("top", "single", 4) + &rule("bottom", "single", 4) + &inside;
+        assert!((extra(&single) - 0.25).abs() < 1e-4);
+        // A 2.25pt double outer border over the 0.5pt inside rule.
+        let double = rule("top", "double", 6) + &rule("bottom", "double", 6) + &inside;
+        assert!((extra(&double) - 2.0).abs() < 1e-4);
+        assert_eq!(extra(""), 0.0);
+
+        // finnish_event_rescue_plan_template p7: three one-line paragraphs of
+        // 12.65pt between 0.5pt rules with 38.66pt of room. The third fits
+        // by 0.21pt, but not with the 0.25pt of the closing rule under it.
+        let line = || {
+            CellContentItem::Paragraph(CellParagraphLayout {
+                lines: vec![Default::default()],
+                line_h: 12.65,
+                ..Default::default()
+            })
+        };
+        let cell = CellLayout {
+            items: vec![line(), line(), line()],
+            cm: CellMargins {
+                top: 0.25,
+                left: 0.0,
+                bottom: 0.25,
+                right: 0.0,
+            },
+            total_height: 38.45,
+            trailing_space_after: 0.0,
+            text_direction: Default::default(),
+        };
+        let split = |room: f32| find_cell_split(&cell, &CELL_START, room, false).item;
+        assert_eq!(split(38.66), 3);
+        assert_eq!(split(38.66 - extra(&single)), 2);
+    }
+
+    #[test]
     fn unstyled_tables_shift_after_the_first_page() {
         let shifts = |compat| [0.0, 0.5, 1.0, 1.5, 3.0, 4.5].map(|b| later_page_shift(b, compat));
         assert_eq!(shifts(15), [0.0, -0.25, 0.0, 0.25, 0.0, 0.25]);
         assert_eq!(shifts(14), [-0.5, -1.0, -1.0, -1.25, -3.0, -4.25]);
+    }
+
+    #[test]
+    fn a_table_moved_to_the_next_page_starts_below_its_top_band() {
+        use crate::display::Item;
+        fn baselines(items: &[Item], out: &mut Vec<f32>) {
+            for item in items {
+                match item {
+                    Item::Group(items) => baselines(items, out),
+                    Item::Text(run) => out.push(run.matrix[5]),
+                    _ => {}
+                }
+            }
+        }
+        // The table's baseline on the last page, after `filler`pt of page.
+        let baseline = |filler: u32, position: &str| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}<w:tbl><w:tblPr>{position}<w:tblBorders><w:top w:val="single" w:sz="24"/></w:tblBorders></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="1000"/></w:trPr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#,
+                if filler == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        r#"<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="{}" w:lineRule="exact"/></w:pPr></w:p>"#,
+                        filler * 20
+                    )
+                }
+            );
+            let mut doc = crate::docx::parse_document_xml(&xml);
+            let recording = super::super::canvas::Recording::start();
+            super::super::render(&mut doc, &crate::ConvertOptions::default()).unwrap();
+            let display = recording.finish().unwrap();
+            let mut out = Vec::new();
+            baselines(&display.pages.last().unwrap().items, &mut out);
+            (display.pages.len(), out[0])
+        };
+        let (_, top) = baseline(0, "");
+        let hoisted = r#"<w:tblpPr w:vertAnchor="text" w:tblpY="-1"/>"#;
+        for position in ["", hoisted] {
+            let (pages, moved) = baseline(620, position);
+            assert_eq!(pages, 2);
+            assert!(
+                (moved - top).abs() < 0.3,
+                "{position}: {moved} against {top}"
+            );
+        }
     }
 
     #[test]

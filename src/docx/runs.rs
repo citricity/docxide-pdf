@@ -283,6 +283,7 @@ struct ParagraphRunDefaults {
     dstrike: bool,
     color: Option<Option<[u8; 3]>>,
     char_spacing: f32,
+    text_scale: Option<f32>,
     kern_threshold: Option<f32>,
     ligatures: bool,
     number_forms: crate::model::NumberForms,
@@ -372,6 +373,7 @@ impl ParagraphRunDefaults {
             char_spacing: run
                 .and_then(|r| r.char_spacing)
                 .unwrap_or(defaults.char_spacing),
+            text_scale: run.and_then(|r| r.text_scale).or(defaults.text_scale),
             lang: style_or_clone(|r| r.lang.as_ref(), &defaults.lang),
             lang_east_asia: style_or_clone(|r| r.lang_east_asia.as_ref(), &defaults.lang_east_asia),
             lang_bidi: style_or_clone(|r| r.lang_bidi.as_ref(), &defaults.lang_bidi),
@@ -576,7 +578,11 @@ impl ParagraphRunDefaults {
             }),
             // ponytail: direct formatting only, as in tokyo_welfare.
             snap_to_grid: rpr.and_then(|n| wml_bool(n, "snapToGrid")) != Some(false),
-            text_scale: rpr.and_then(|n| wml_attr(n, "w")).map_or(100.0, text_scale),
+            text_scale: own
+                .text_scale
+                .or_else(|| char_style.and_then(|cs| cs.text_scale))
+                .or(self.text_scale)
+                .unwrap_or(100.0),
             caps: own.caps.or_else(|| cs(|c| c.caps)).unwrap_or(self.caps),
             small_caps: own
                 .small_caps
@@ -820,6 +826,15 @@ fn split_run_by_script(run: Run, defaults: &StyleDefaults) -> Vec<Run> {
                 plain_fonts.get(&ch)
             }
         } else if is_east_asian_char(ch) {
+            ea_font.as_ref()
+        } else if run.east_asia_hint && !run.complex_script && super::is_hint_ambiguous(ch) {
+            // The hint decides the characters both fonts could draw:
+            // wencheng_innovation_enclave_rules has seven “…” pairs in
+            // hint="eastAsia" runs drawn one em wide in the East Asian font
+            // and one pair in a hint="default" run, between the same Chinese
+            // text and in the same zh-CN language, drawn in Times New Roman.
+            // A w:rtl run stays in its cs font all the same
+            // (arabic_uae_food_security's hinted "•" is Dubai).
             ea_font.as_ref()
         } else if code_page_fallback.is_some() && is_non_latin_letter(ch) {
             code_page_fallback.as_ref()
@@ -1153,9 +1168,8 @@ struct DrawingLine {
 /// letterhead): a 192 x 72pt address box after a 180.45 x 80.15pt name box
 /// starts 180.6pt right of it and 8.26pt lower (8.15pt plus the baseline grid).
 /// An inline drawing's first item is the box over its whole extent.
-/// ponytail: inline pictures and text on the line don't move the boxes, and
-/// boxes wider than the line together don't wrap; model both with a fixture
-/// that mixes them.
+/// ponytail: text on the line doesn't move the boxes, and boxes wider than
+/// the line together don't wrap; model both with a fixture that mixes them.
 fn place_on_line(
     items: &mut [RunDrawingResult],
     line: &mut DrawingLine,
@@ -1170,30 +1184,72 @@ fn place_on_line(
         return;
     }
     let (width, height) = (extent.width_pt, extent.height_pt);
-    let drop = line.height - height;
-    let down = drop.max(0.0);
+    let x = line.x;
+    let down = line.take(width, height, textboxes, floating_images, connectors);
     for item in items.iter_mut() {
         match item {
-            RunDrawingResult::TextBox(tb) => shift_textbox(tb, line.x, down),
-            RunDrawingResult::Floating(fi) => shift_floating(fi, line.x, down),
-            RunDrawingResult::Connector(c) => shift_connector(c, line.x, down),
+            RunDrawingResult::TextBox(tb) => shift_textbox(tb, x, down),
+            RunDrawingResult::Floating(fi) => shift_floating(fi, x, down),
+            RunDrawingResult::Connector(c) => shift_connector(c, x, down),
             _ => {}
         }
     }
-    // A taller drawing lowers the baseline under the ones already placed.
-    if drop < 0.0 {
-        textboxes
-            .iter_mut()
-            .for_each(|tb| shift_textbox(tb, 0.0, -drop));
-        floating_images
-            .iter_mut()
-            .for_each(|fi| shift_floating(fi, 0.0, -drop));
-        connectors
-            .iter_mut()
-            .for_each(|c| shift_connector(c, 0.0, -drop));
+}
+
+impl DrawingLine {
+    /// Adds a `width` x `height` box to the line and returns how far below
+    /// the line's top it starts.
+    fn take(
+        &mut self,
+        width: f32,
+        height: f32,
+        textboxes: &mut [Textbox],
+        floating_images: &mut [FloatingImage],
+        connectors: &mut [ConnectorShape],
+    ) -> f32 {
+        let drop = self.height - height;
+        // A taller box lowers the baseline under the drawings already placed.
+        if drop < 0.0 {
+            textboxes
+                .iter_mut()
+                .for_each(|tb| shift_textbox(tb, 0.0, -drop));
+            floating_images
+                .iter_mut()
+                .for_each(|fi| shift_floating(fi, 0.0, -drop));
+            connectors
+                .iter_mut()
+                .for_each(|c| shift_connector(c, 0.0, -drop));
+        }
+        self.x += width;
+        self.height = self.height.max(height);
+        drop.max(0.0)
     }
-    line.x += width;
-    line.height = line.height.max(height);
+
+    /// An inline picture is a character of the line like the drawings: the
+    /// next drawing starts where it ends and stands on its baseline. Word
+    /// example (stubbington_medical_practice_newsletter page 3): a 146.25 x
+    /// 66.75pt box after 123.5 x 120.3pt and 172.5 x 113.3pt pictures starts
+    /// 296.7pt right of the first picture's left edge, its foot 0.75pt above
+    /// the pictures' feet.
+    /// ponytail: that box has a 1pt outline, and the 0.75pt it sits right of
+    /// and above the plain place is not modelled; measure boxes of other
+    /// outline widths beside a picture first.
+    /// The picture's run, formatted as `fmt`, then joins `runs`.
+    fn push_picture(
+        &mut self,
+        fmt: &Run,
+        img: EmbeddedImage,
+        runs: &mut Vec<Run>,
+        textboxes: &mut [Textbox],
+        floating_images: &mut [FloatingImage],
+        connectors: &mut [ConnectorShape],
+    ) {
+        if !fmt.vanish {
+            let (width, height) = img.layout_size();
+            self.take(width, height, textboxes, floating_images, connectors);
+        }
+        runs.push(fmt.picture_run(img));
+    }
 }
 
 fn shift_offset(h: &mut HorizontalPosition, v: &mut VerticalPosition, dx: f32, dy: f32) {
@@ -1243,7 +1299,14 @@ macro_rules! handle_drawing_result {
         for item in items {
             match item {
                 RunDrawingResult::Inline(img) => {
-                    $runs.push($fmt.picture_run(img));
+                    $line.push_picture(
+                        &$fmt,
+                        img,
+                        &mut $runs,
+                        &mut $textboxes,
+                        &mut $floating_images,
+                        &mut $connectors,
+                    );
                 }
                 RunDrawingResult::Floating(mut fi) => {
                     fi.anchor_at_start = $pending.is_empty() && anchor_precedes_text(&$runs);
@@ -2112,12 +2175,30 @@ pub(super) fn parse_runs<R: Read + Seek>(
                             fi.anchor_run = runs.len();
                             push_floating(&mut floating_images, &textboxes, fi);
                         } else if let Some(img) = parse_object_inline_image(child, ctx) {
-                            runs.push(fmt.picture_run(img));
+                            drawing_line.push_picture(
+                                &fmt,
+                                img,
+                                &mut runs,
+                                &mut textboxes,
+                                &mut floating_images,
+                                &mut connectors,
+                            );
                         }
                     } else if let Some(connector) = parse_connector_from_vml(child) {
                         connectors.push(connector);
                     } else if let Some(tb) = parse_textbox_from_vml(child, ctx) {
-                        push_textbox(&floating_images, &mut textboxes, tb);
+                        handle_drawing_result!(
+                            Some(RunDrawingResult::TextBox(tb)),
+                            fmt,
+                            runs,
+                            floating_images,
+                            textboxes,
+                            inline_chart,
+                            smartart,
+                            connectors,
+                            pending_text,
+                            drawing_line
+                        );
                     }
                 }
                 "object" if fields_visible(&field_stack) => {
@@ -2127,7 +2208,14 @@ pub(super) fn parse_runs<R: Read + Seek>(
                         fi.anchor_run = runs.len();
                         push_floating(&mut floating_images, &textboxes, fi);
                     } else if let Some(img) = parse_object_inline_image(child, ctx) {
-                        runs.push(fmt.picture_run(img));
+                        drawing_line.push_picture(
+                            &fmt,
+                            img,
+                            &mut runs,
+                            &mut textboxes,
+                            &mut floating_images,
+                            &mut connectors,
+                        );
                     }
                 }
                 "footnoteReference" if field_stack.is_empty() => {
@@ -2376,7 +2464,7 @@ fn parse_vml_horizontal_rule(pict_node: roxmltree::Node) -> Option<HorizontalRul
 
 /// A `w:w` value in percent. Word scales by 1 to 600% and draws anything
 /// else at 100%: examples drew 0, 601, 700 and 1000 like 100.
-fn text_scale(val: &str) -> f32 {
+pub(super) fn text_scale(val: &str) -> f32 {
     val.trim_end_matches('%')
         .parse::<f32>()
         .ok()
@@ -2408,6 +2496,73 @@ mod tests {
         assert!(fmt.ptab_run(TabAlignment::Left).vanish);
         assert!(fmt.styled_run().vanish);
         assert!(!Run::default().minimal_run().vanish);
+    }
+
+    #[test]
+    fn vml_shapes_in_the_text_flow_take_their_place_on_the_line() {
+        let doc = crate::docx::parse_bytes(
+            include_bytes!(
+                "../../tests/fixtures/scraped/stubbington_medical_practice_newsletter/input.docx"
+            ),
+            crate::RevisionView::Final,
+        )
+        .unwrap();
+        let on_line: Vec<Vec<(f32, f32, f32)>> = doc
+            .sections
+            .iter()
+            .flat_map(|s| &s.blocks)
+            .filter_map(|b| match b {
+                crate::model::Block::Paragraph(p) => Some(p),
+                crate::model::Block::Table(_) => None,
+            })
+            .map(|p| {
+                p.textboxes
+                    .iter()
+                    .filter(|tb| tb.on_line && !tb.in_group)
+                    .map(|tb| (tb.h_position.offset_or_zero(), tb.width_pt, tb.height_pt))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|boxes| !boxes.is_empty())
+            .collect();
+        // Word's PDF: the bank holiday group is 465.5 x 113.8pt at the left
+        // margin with the next paragraph below it, and the last paragraph's
+        // two boxes start 198.8pt apart with their first lines level.
+        assert_eq!(
+            on_line[1..],
+            [
+                vec![(0.0, 465.5, 113.85)],
+                vec![(0.0, 198.45, 183.15), (198.45, 323.05, 183.15)],
+            ]
+        );
+        // The dose box follows its paragraph's two pictures (123.54 and
+        // 172.46pt wide): Word's PDF has its outline 296.7pt right of the
+        // first picture's left edge.
+        let [(x, w, h)] = on_line[0][..] else {
+            panic!()
+        };
+        assert!((x - 296.0).abs() < 0.01, "{x}");
+        assert_eq!((w, h), (146.25, 66.75));
+    }
+
+    #[test]
+    fn a_picture_on_the_line_moves_the_next_box_onto_its_baseline() {
+        // stubbington_medical_practice_newsletter page 3: Word draws the
+        // pictures' and the box's feet on one baseline (0.75pt apart).
+        let mut line = DrawingLine::default();
+        line.take(123.54, 120.3, &mut [], &mut [], &mut []);
+        line.take(172.46, 113.3, &mut [], &mut [], &mut []);
+        let mut items = vec![inline_box(146.25, 66.75)];
+        place_on_line(&mut items, &mut line, &mut [], &mut [], &mut []);
+        let Some(RunDrawingResult::TextBox(tb)) = items.pop() else {
+            unreachable!()
+        };
+        assert!((tb.h_position.offset_or_zero() - 296.0).abs() < 1e-3);
+        assert!((tb.v_offset_pt - (120.3 - 66.75)).abs() < 1e-3);
+        // A taller picture after it lowers the baseline under the box too.
+        let mut placed = [tb];
+        line.take(50.0, 150.0, &mut placed, &mut [], &mut []);
+        assert!((placed[0].v_offset_pt - (150.0 - 66.75)).abs() < 1e-3);
+        assert!((line.x - 492.25).abs() < 1e-3);
     }
 
     #[test]
@@ -2586,6 +2741,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn text_scale_is_inherited_from_styles() {
+        let style = |kind: &str, id: &str, rest: &str| {
+            format!(r#"<w:style w:type="{kind}" w:styleId="{id}">{rest}</w:style>"#)
+        };
+        let scale = |val: u32| format!(r#"<w:rPr><w:w w:val="{val}"/></w:rPr>"#);
+        let styles = format!(
+            r#"<w:styles xmlns:w="{WML_NS}"><w:docDefaults><w:rPrDefault>{}</w:rPrDefault></w:docDefaults>{}{}{}</w:styles>"#,
+            scale(80),
+            style("paragraph", "Note", &scale(90)),
+            style("paragraph", "Child", r#"<w:basedOn w:val="Note"/>"#),
+            style("character", "Wide", &scale(150)),
+        );
+        let para = |style: &str, rpr: &str| {
+            format!(
+                r#"<w:p><w:pPr><w:pStyle w:val="{style}"/></w:pPr><w:r><w:rPr>{rpr}</w:rPr><w:t>a</w:t></w:r></w:p>"#
+            )
+        };
+        let document = format!(
+            r#"<w:document xmlns:w="{WML_NS}"><w:body>{}{}{}{}</w:body></w:document>"#,
+            para("Other", ""),
+            para("Child", ""),
+            para("Child", r#"<w:rStyle w:val="Wide"/>"#),
+            para("Child", r#"<w:rStyle w:val="Wide"/><w:w w:val="100"/>"#),
+        );
+        let doc = crate::docx::parse_parts(&[
+            ("word/document.xml", document.as_str()),
+            ("word/styles.xml", styles.as_str()),
+        ]);
+        let scales: Vec<f32> = doc.sections[0]
+            .blocks
+            .iter()
+            .map(|b| match b {
+                crate::model::Block::Paragraph(p) => p.runs[0].text_scale,
+                _ => panic!("paragraph"),
+            })
+            .collect();
+        assert_eq!(scales, [80.0, 90.0, 150.0, 100.0]);
+    }
+
     fn run(text: &str, shading: Option<[u8; 3]>, highlight: Option<[u8; 3]>) -> Run {
         Run {
             text: text.to_string(),
@@ -2624,6 +2819,51 @@ mod tests {
         // what `fonts::plain_complex_fonts` gives a face that lacks them
         // (here no face at all).
         assert_eq!(split(Some("Tahoma"), false), expect("Times New Roman"));
+    }
+
+    #[test]
+    fn hinted_quotes_take_the_east_asian_font() {
+        let split = |hint: bool, text: &str| {
+            let mut r = run(text, None, None);
+            r.font_name = "Times New Roman".into();
+            r.east_asia_font_name = Some("仿宋_GB2312".into());
+            r.east_asia_hint = hint;
+            split_run_by_script(r, &StyleDefaults::default())
+                .into_iter()
+                .map(|r| (r.text, r.font_name))
+                .collect::<Vec<_>>()
+        };
+        let seg = |t: &str, f: &str| (t.to_string(), f.to_string());
+        assert_eq!(split(true, "“"), vec![seg("“", "仿宋_GB2312")]);
+        assert_eq!(
+            split(true, "设立“一票”4%"),
+            vec![
+                seg("设立“一票”", "仿宋_GB2312"),
+                seg("4%", "Times New Roman")
+            ]
+        );
+        let rtl = |text: &str| {
+            let mut r = run(text, None, None);
+            r.font_name = "Dubai".into();
+            r.east_asia_font_name = Some("Calibri".into());
+            r.east_asia_hint = true;
+            r.complex_script = true;
+            split_run_by_script(r, &StyleDefaults::default())
+                .into_iter()
+                .map(|r| (r.text, r.font_name))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rtl("•"), vec![seg("•", "Dubai")]);
+        // Unhinted, a quote stays in the Latin font among Chinese text.
+        assert_eq!(
+            split(false, "设立“一票”"),
+            vec![
+                seg("设立", "仿宋_GB2312"),
+                seg("“", "Times New Roman"),
+                seg("一票", "仿宋_GB2312"),
+                seg("”", "Times New Roman")
+            ]
+        );
     }
 
     #[test]

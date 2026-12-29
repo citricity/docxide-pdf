@@ -45,9 +45,6 @@ type PlainComplexFace = Option<Option<&'static str>>;
 
 #[derive(Default)]
 pub(super) struct StyleDefaults {
-    /// The document has no pPrDefault: paragraphs take Word's built-in
-    /// 8pt-after, 1.158-line defaults (`space_after`, `line_spacing`).
-    pub(super) builtin_para_defaults: bool,
     /// `doNotUseHTMLParagraphAutoSpacing` (settings): auto spacing flags off.
     pub(super) no_html_auto_spacing: bool,
     pub(super) no_indent_as_num_tab: bool,
@@ -61,6 +58,9 @@ pub(super) struct StyleDefaults {
     /// Before compatibilityMode 15 an anchor aligned left or right on the
     /// page goes beside the text (`HRelativeFrom::LegacyPage`).
     pub(super) legacy_page_align: bool,
+    /// No docDefaults in a document from before Word 2010 layout: its lines may
+    /// end in a hanging Latin mark (`paragraph::latin_marks_hang`).
+    pub(super) latin_marks_hang: bool,
     /// The characters of a run Word writes as one text matrix
     /// (`runs::break_into_writer_pieces`).
     pub(super) writer_piece: usize,
@@ -106,6 +106,7 @@ pub(super) struct StyleDefaults {
     pub(super) underline_color: Option<[u8; 3]>,
     pub(super) color: Option<Option<[u8; 3]>>,
     pub(super) char_spacing: f32,
+    pub(super) text_scale: Option<f32>,
     pub(super) lang: Option<String>,
     pub(super) lang_east_asia: Option<String>,
     pub(super) lang_bidi: Option<String>,
@@ -143,6 +144,7 @@ pub(super) struct ParagraphStyle {
     pub(super) keep_lines: Option<bool>,
     /// `w:wordWrap`; false breaks words at the line end.
     pub(super) word_wrap: Option<bool>,
+    pub(super) overflow_punct: Option<bool>,
     pub(super) widow_control: Option<bool>,
     pub(super) text_alignment: Option<crate::model::TextAlignment>,
     pub(super) page_break_before: Option<bool>,
@@ -215,6 +217,8 @@ pub(super) struct RunProps {
     /// See `Run::words_apart`.
     pub(super) words_apart: Option<bool>,
     pub(super) char_spacing: Option<f32>,
+    /// `w:w` in percent (`runs::text_scale`).
+    pub(super) text_scale: Option<f32>,
     pub(super) kern_threshold: Option<f32>,
     /// `w14:ligatures`: whether its value includes standard ligatures.
     pub(super) ligatures: Option<bool>,
@@ -308,6 +312,7 @@ pub(super) fn parse_run_props(rpr: roxmltree::Node, theme: &ThemeFonts) -> RunPr
         words_apart: wml(rpr, "bdr")
             .map(|b| b.attribute((WML_NS, "frame")).is_some_and(parse_on_off)),
         char_spacing: parse_char_spacing(rpr),
+        text_scale: wml_attr(rpr, "w").map(super::runs::text_scale),
         kern_threshold: parse_kern(rpr),
         ligatures: parse_ligatures(rpr),
         num_spacing: parse_number_feature(
@@ -371,6 +376,7 @@ impl RunProps {
             border,
             words_apart,
             char_spacing,
+            text_scale,
             kern_threshold,
             ligatures,
             num_spacing,
@@ -706,6 +712,10 @@ fn with_normal_template(xml: &str) -> String {
         return xml.to_string();
     };
     let root = doc.root_element();
+    if !root.has_children() {
+        // `with_template_doc_defaults` replaces it whole.
+        return xml.to_string();
+    }
     let defaults = template_defaults_for(root);
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     match wml(root, "docDefaults") {
@@ -754,13 +764,20 @@ fn doc_defaults_insertion_point(root: roxmltree::Node) -> std::ops::Range<usize>
 /// auto lines (a bare 16pt Calibri Light paragraph steps 30.48 = 19.5 ×
 /// 1.158 + 8, not 19.5).
 fn with_template_doc_defaults(xml: Option<String>) -> String {
+    let template_only =
+        || format!(r#"<w:styles xmlns:w="{WML_NS}">{NORMAL_TEMPLATE_DEFAULTS}</w:styles>"#);
     let Some(xml) = xml else {
-        return format!(r#"<w:styles xmlns:w="{WML_NS}">{NORMAL_TEMPLATE_DEFAULTS}</w:styles>"#);
+        return template_only();
     };
     let Ok(doc) = roxmltree::Document::parse(&xml) else {
         return xml;
     };
     let root = doc.root_element();
+    // A bare `<w:styles/>` says no more than a missing part, and has no inside
+    // to insert the template's docDefaults into.
+    if !root.has_children() {
+        return template_only();
+    }
     if wml(root, "docDefaults").is_some() {
         return xml;
     }
@@ -797,6 +814,9 @@ pub(super) fn parse_styles<R: Read + Seek>(
             xml
         }
     });
+    defaults.latin_marks_hang = xml_content
+        .as_ref()
+        .is_none_or(|xml| !xml.contains("docDefaults"));
     let xml_content = with_template_doc_defaults(xml_content);
     let Some(xml) = roxmltree::Document::parse(&xml_content).ok() else {
         return StylesInfo {
@@ -843,6 +863,7 @@ pub(super) fn parse_styles<R: Read + Seek>(
             defaults.underline_color = r.underline_color;
             defaults.color = r.color;
             defaults.char_spacing = r.char_spacing.unwrap_or(0.0);
+            defaults.text_scale = r.text_scale;
             (defaults.lang, defaults.lang_east_asia, defaults.lang_bidi) =
                 (r.lang, r.lang_east_asia, r.lang_bidi);
             defaults.complex = r.complex;
@@ -853,7 +874,6 @@ pub(super) fn parse_styles<R: Read + Seek>(
         // 13.79 × 1.158 + 8 and 11.49 × 1.158 + 8. An empty pPrDefault keeps
         // the OOXML defaults (single, nothing after).
         if wml(doc_defaults, "pPrDefault").is_none() {
-            defaults.builtin_para_defaults = true;
             defaults.space_after = 8.0;
             defaults.line_spacing = LineSpacing::Auto(278.0 / 240.0);
         }
@@ -959,6 +979,7 @@ pub(super) fn parse_styles<R: Read + Seek>(
                 let keep_next = ppr.and_then(|ppr| wml_bool(ppr, "keepNext"));
                 let keep_lines = ppr.and_then(|ppr| wml_bool(ppr, "keepLines"));
                 let word_wrap = ppr.and_then(|ppr| wml_bool(ppr, "wordWrap"));
+                let overflow_punct = ppr.and_then(|ppr| wml_bool(ppr, "overflowPunct"));
                 let widow_control = ppr.and_then(|ppr| wml_bool(ppr, "widowControl"));
                 let text_alignment = ppr
                     .and_then(|ppr| wml_attr(ppr, "textAlignment"))
@@ -1018,6 +1039,7 @@ pub(super) fn parse_styles<R: Read + Seek>(
                         keep_next,
                         keep_lines,
                         word_wrap,
+                        overflow_punct,
                         widow_control,
                         text_alignment,
                         page_break_before,
@@ -1279,6 +1301,7 @@ fn resolve_based_on(styles: &mut HashMap<String, ParagraphStyle>) {
                     keep_next,
                     keep_lines,
                     word_wrap,
+                    overflow_punct,
                     page_break_before,
                     num_id,
                     num_ilvl,
@@ -1418,6 +1441,65 @@ mod tests {
         ))));
         let own = format!(r#"<w:styles xmlns:w="{WML_NS}"><w:docDefaults/></w:styles>"#);
         assert_eq!(with_template_doc_defaults(Some(own.clone())), own);
+    }
+
+    /// alfies_arc_adult_safeguarding_policy: Word kerns its Arial, so "policy
+    /// and related procedures" fits its line.
+    #[test]
+    fn an_empty_styles_part_takes_the_template_defaults() {
+        let document = format!(
+            r#"<w:document xmlns:w="{WML_NS}"><w:body><w:p><w:r><w:t>a</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        for styles in [
+            format!(r#"<w:styles xmlns:w="{WML_NS}"/>"#),
+            format!(r#"<w:styles xmlns:w="{WML_NS}"></w:styles>"#),
+        ] {
+            let parsed = crate::docx::parse_parts(&[
+                ("word/document.xml", &document),
+                ("word/styles.xml", &styles),
+            ]);
+            let crate::model::Block::Paragraph(p) = &parsed.sections[0].blocks[0] else {
+                panic!("expected a paragraph");
+            };
+            assert!(p.runs[0].kerns_at(p.runs[0].font_size), "{styles}");
+            assert_eq!((p.runs[0].font_size, p.space_after), (12.0, 8.0));
+        }
+    }
+
+    #[test]
+    fn latin_marks_hang_only_without_doc_defaults_or_a_mode() {
+        let hangs = |defaults: &str, settings: &str, style: &str, direct: &str| {
+            let parsed = crate::docx::parse_parts(&[
+                (
+                    "word/document.xml",
+                    format!(
+                        r#"<w:document xmlns:w="{WML_NS}"><w:body><w:p><w:pPr><w:pStyle w:val="b"/>{direct}</w:pPr><w:r><w:t>a</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+                    ),
+                ),
+                (
+                    "word/styles.xml",
+                    format!(
+                        r#"<w:styles xmlns:w="{WML_NS}">{defaults}<w:style w:type="paragraph" w:styleId="a"><w:pPr>{style}</w:pPr></w:style><w:style w:type="paragraph" w:styleId="b"><w:basedOn w:val="a"/></w:style></w:styles>"#
+                    ),
+                ),
+                (
+                    "word/settings.xml",
+                    format!(r#"<w:settings xmlns:w="{WML_NS}">{settings}</w:settings>"#),
+                ),
+            ]);
+            let crate::model::Block::Paragraph(p) = &parsed.sections[0].blocks[0] else {
+                panic!("expected a paragraph");
+            };
+            p.latin_marks_hang
+        };
+        let off = r#"<w:overflowPunct w:val="0"/>"#;
+        let mode = r#"<w:compat><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/></w:compat>"#;
+        assert!(hangs("", "", "", ""));
+        assert!(hangs("", "", off, "<w:overflowPunct/>"));
+        assert!(!hangs("", "", off, ""));
+        assert!(!hangs("", "", "", off));
+        assert!(!hangs("<w:docDefaults/>", "", "", ""));
+        assert!(!hangs("", mode, "", ""));
     }
 
     #[test]

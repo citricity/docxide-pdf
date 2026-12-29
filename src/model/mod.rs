@@ -167,6 +167,11 @@ pub struct SectionProperties {
     /// doc-wide settings.xml bag.
     pub footnote_num_fmt: Option<String>,
     pub endnote_num_fmt: Option<String>,
+    /// How far an even page's text sits from an odd page's, in points, where
+    /// the gutter changes sides (`pdf::gutter_shift`): minus the gutter for a
+    /// left gutter, plus it for `w:rtlGutter`, 0 without a side gutter. The
+    /// margins themselves hold the odd page's gutter.
+    pub gutter_even_shift: f32,
 }
 
 impl SectionProperties {
@@ -662,6 +667,11 @@ impl WrapType {
     pub fn wraps_beside(self) -> bool {
         matches!(self, WrapType::Square | WrapType::Tight | WrapType::Through)
     }
+
+    /// Tight and through wrapping follow the wrap polygon, not the box.
+    pub fn wraps_by_polygon(self) -> bool {
+        matches!(self, WrapType::Tight | WrapType::Through)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -803,6 +813,8 @@ pub struct Paragraph {
     pub list_label_font: Option<String>,
     /// The font the label's East Asian characters are drawn in.
     pub list_label_east_asia_font: Option<String>,
+    /// The size the label counts with in its line; a superscript or subscript
+    /// one is drawn smaller (`pdf::list_label::drawn_label_size`).
     pub list_label_font_size: Option<f32>,
     /// How far a superscript or subscript label sits above the baseline.
     pub list_label_rise: f32,
@@ -845,6 +857,9 @@ pub struct Paragraph {
     pub suppress_line_numbers: bool,
     /// `w:wordWrap w:val="0"`: a word breaks wherever the line ends.
     pub break_words: bool,
+    /// Its Chinese or Japanese text may end a line in a hanging Latin mark
+    /// (`docx::paragraph::latin_marks_hang`).
+    pub latin_marks_hang: bool,
     pub widow_control: bool,
     pub line_spacing: Option<LineSpacing>,
     pub image: Option<EmbeddedImage>,
@@ -1296,6 +1311,9 @@ pub struct TextShadow {
     /// What the text stands on: the run's, paragraph's, cell's or box's fill
     /// or the page's colour (`docx::doc_fields::whiten_auto_text_on_dark`).
     pub paper: [u8; 3],
+    /// A VML `v:shadow` copies the filled glyphs alone; a `w14:shadow` their
+    /// outline too.
+    pub glyphs_only: bool,
 }
 
 impl TextShadow {
@@ -1326,6 +1344,7 @@ impl Default for TextShadow {
             anchor: (0.5, 1.0),
             relief: false,
             paper: [255; 3],
+            glyphs_only: false,
         }
     }
 }

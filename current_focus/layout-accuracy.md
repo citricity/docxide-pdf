@@ -67,9 +67,10 @@ Commands: `python3 tools/line_diff.py <ref> <gen>`, `python3 tools/pdf_lines.py
 ### 2.2 Remaining focus fixtures (§4)
 
 1. **maine (4.6 → 39.4): nested layout tables with `tblCellSpacing`.**
-   - **Done (2026-10-13), width:** a real grid now shrinks to its pct share
-     (≤ 100%), but never grows to it, never above 100%, and never when the
-     share has no room for a nested table or inline picture. The 42-document
+   - **Done (2026-10-13), width:** a real grid shrinks to its pct share, but
+     never when the share has no room for a nested table or inline picture.
+     Superseded 2026-12-27 (#206): a stated `tblW` is filled from the cells'
+     widths and content, up and down, over 100% too (`preferred_columns`). The 42-document
      pct-vs-grid corpus subset was re-exported with Word's **online** preset
      (`subsets/pct_grid_online/`): 43.64 → 44.05 with the rule alone, no
      document down more than 0.6. Evidence for each exception: a 93% table
@@ -188,7 +189,7 @@ when they moved to `scraped/` with baselines. References are online exports.
 | physical_education_curriculum_map | 27.9 → 77.8 | done (underline split at plain gaps; floating tables' half-border shift) |
 | australian_higher_education_guidelines | 34.2 → 65.3 | done (35 pages as Word) |
 | czech_village_budget_commentary | 11.3 → 51.1 | header 1.1pt high: its picture-only header line at 1.5× takes Calibri-sized leading (what-ifs: picture run → TNR −0.5, mark → Calibri no change), unlike body paragraphs, where Word uses the mark (2026-10-13 probe); header picture lines unprobed |
-| italian_academic_cv_form | 28.1 → 45.1 | page breaks as Word; remaining gap untriaged |
+| italian_academic_cv_form | 28.1 → 99.0 | done |
 | cyprus_ucits_marketing_registry | 29.9 → 79.7 | done (3 pages as Word) |
 | potamites_genetic_distance_table | 14.0 → 72.7 | done (EMF text, lines, fills, rclFrame; clipping and opaque text backgrounds not done) |
 | maine_criminal_history_record | 4.5 → 39.4 | §2.2 item 1 (width and cell spacing done; nested floating tables open) |

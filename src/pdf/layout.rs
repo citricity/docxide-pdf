@@ -208,9 +208,24 @@ fn resolve_tab_aligned_start(
     }
 }
 
-/// U+00A0 (non-breaking space) renders as a space but must not allow line breaks.
+/// Spaces that are glyphs of their word: U+00A0, and all fixed-width spaces but
+/// the en, em and four-per-em space, the only ones Word breaks at (probe
+/// 2026-12-29; run-borders p4 wraps "University" + U+2009 + "ProQuest" whole).
+fn is_glued_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00a0}'
+            | '\u{2000}'
+            | '\u{2001}'
+            | '\u{2004}'
+            | '\u{2006}'..='\u{200a}'
+            | '\u{202f}'
+            | '\u{205f}'
+    )
+}
+
 pub(super) fn is_break_space(c: char) -> bool {
-    c.is_whitespace() && c != '\u{00a0}' && c != '\u{3000}'
+    c.is_whitespace() && !is_glued_space(c) && c != '\u{3000}'
 }
 
 /// Word wraps a URL only after a hyphen, or at the margin once it is wider
@@ -257,10 +272,26 @@ fn word_pair_rule(a: char, b: char) -> Option<bool> {
             return Some(true);
         }
     }
-    // A period immediately followed by an opening parenthesis remains joined,
-    // as does a closing one: wa_local_government keeps "s. 5.85(2)(a)" and
-    // "5.62(1)(d)(ii)(I)" whole where UAX #14 breaks between ")(".
-    if matches!(a, '.' | ')') && b == '(' {
+    // An opening bracket stays on the punctuation or closing bracket before it,
+    // where UAX #14 breaks: wa_local_government keeps "5.62(1)(d)(ii)(I)"
+    // whole, uk_commercial_lease "[approves][specifies" and "ends[.][; and]"
+    // (the other marks: Word probe 2026-12-29).
+    if matches!(
+        a,
+        '.' | ',' | ';' | ':' | '!' | '?' | '/' | ')' | ']' | '}'
+    ) && matches!(b, '(' | '[' | '{')
+    {
+        return Some(false);
+    }
+    // Word breaks after an em dash, never before it as UAX #14 (class B2)
+    // allows: carbon_farming wraps "(2B)—90" and "number—savanna" whole with
+    // room for the part before the dash, and "AI——" and "2018——" in Chinese
+    // text too. An ideograph or a full-width bracket does end a line before
+    // "——" (Word probe 2026-12-29).
+    if b == '\u{2014}'
+        && (a.is_alphanumeric() && !crate::docx::is_east_asian_char(a)
+            || matches!(a, ')' | ']' | '}'))
+    {
         return Some(false);
     }
     // Word keeps an abbreviation joined to an adjacent numero sign.
@@ -306,6 +337,10 @@ fn word_pair_rule(a: char, b: char) -> Option<bool> {
     if a == '\u{2014}' && b == '\u{a0}' {
         return Some(true);
     }
+    // Class BA allows a break after most of these, Word doesn't.
+    if is_glued_space(a) {
+        return Some(false);
+    }
     // Word breaks after any breaking space, also before what LB13 glues to it
     // (`.`, `,`, `/`, `)`, `!`): czech_wastewater_discharge_permit wraps
     // "Telefon" + 3 spaces + a dot leader, czech_works_contract before
@@ -315,8 +350,9 @@ fn word_pair_rule(a: char, b: char) -> Option<bool> {
         return Some(true);
     }
     // UAX #14 breaks after a solidus, Word doesn't: croatian_grant keeps
-    // "troškova/izdataka" whole and wraps before it.
-    if a == '/' && b.is_alphanumeric() {
+    // "troškova/izdataka" whole and wraps before it, wa_child_services
+    // "say/*affirm", international_terrorism_thesis "___/_____".
+    if a == '/' && (b.is_alphanumeric() || matches!(b, '*' | '_')) {
         return Some(false);
     }
     // Class IN allows a break after an ellipsis before digits, but Word keeps
@@ -1842,6 +1878,16 @@ fn space_underline(
     Some(chunk.struck_like(run))
 }
 
+/// The width of the pending spaces up to the last one its own run leaves
+/// without an underline: what an underlined tab after them does not cover.
+fn bare_space_width(spaces: &[PendingSpaceRun]) -> f32 {
+    let bare = spaces
+        .iter()
+        .rposition(|sp| !underlines_spaces(sp.run))
+        .map_or(0, |i| i + 1);
+    spaces[..bare].iter().map(|sp| sp.width).sum()
+}
+
 /// Record `width` of spaces from `run` and add it to `pending_w`, the space
 /// already waiting, zero when the spaces recorded before were placed.
 fn push_pending_space<'a>(
@@ -1986,6 +2032,8 @@ pub(super) struct CjkLayout {
     /// Justified paragraph under the 2013+ layout in an East Asian document:
     /// a line-final closing mark may hang past the margin (`hangs_past_margin`).
     pub(super) hang_punct: bool,
+    /// `Paragraph::latin_marks_hang` at a probed alignment (left, justified).
+    pub(super) hang_latin: bool,
     /// Whether a line may end after a hyphen. The 2010 layout with
     /// `compressPunctuation` breaks Latin and Cyrillic text at spaces only.
     pub(super) hyphen_breaks: bool,
@@ -2199,6 +2247,18 @@ fn hanging_mark_cut(over: f32, mark_w: f32) -> Option<f32> {
 fn latin_stop_hangs(word: &str, before: Option<char>) -> bool {
     word.strip_suffix('.')
         .is_some_and(|rest| rest.chars().last().or(before).is_some_and(is_ideograph))
+}
+
+/// Whether `word` ends in a Latin mark that `CjkLayout::hang_latin` puts past the
+/// margin: whole as soon as it does not fit, with the rest of the line spread to
+/// the margin, left-aligned and last lines too. Word online probe 2026-12-29,
+/// 12pt Times New Roman, the measure stepped: a 3.0pt comma hangs at 0.3 to
+/// 2.8pt over and wraps at 3.4; these marks hang under eastAsia zh-CN, a comma
+/// under ja-JP too; "»" and "-" wrap, and so does any mark under en-US or
+/// without an East Asian language.
+fn latin_mark_hangs(word: &str, run: &Run) -> bool {
+    word.ends_with([',', '.', ';', ':', '!', '?', ')', '”', '%'])
+        && east_asian_text_lang(run).is_some_and(|l| l.starts_with("zh") || l.starts_with("ja"))
 }
 
 fn is_ideograph(c: char) -> bool {
@@ -2974,22 +3034,11 @@ pub(super) fn build_paragraph_lines(
         // (run-borders p8: such lines start 1.5pt in).
         let pad =
             |b: Option<&crate::model::ParagraphBorder>| b.map_or(0.0, |b| b.width_pt + b.space_pt);
-        let line_start_pad = pad(run.border.as_ref());
+        let border_pad = pad(run.border.as_ref());
         if !text.is_empty() && run.border.as_ref() != prev_border {
-            current_x += pad(prev_border) + line_start_pad;
+            current_x += pad(prev_border) + border_pad;
             prev_border = run.border.as_ref();
         }
-        // The box closes after the run's last word unless the next run
-        // continues it; a word ending the line needs that room too.
-        let closing_pad = if runs
-            .get(run_idx + 1)
-            .is_some_and(|r| r.border == run.border)
-        {
-            0.0
-        } else {
-            line_start_pad
-        };
-
         let mut is_first_word_in_run = true;
         let mut prev_char = None;
         let mut words: std::collections::VecDeque<_> = line_words(text, &cjk).into();
@@ -3099,7 +3148,7 @@ pub(super) fn build_paragraph_lines(
                 } else {
                     0.0
                 };
-            let room = line_room - current_x - pending_space_w;
+            let room = line_room - current_x - pending_space_w - border_pad;
             let soft_room = room + soft.unwrap_or(0.0) + 0.05;
             if ww > soft_room && !in_right_region && source.ends_with(SOFT_HYPHEN) {
                 let whole = (current_chunks.is_empty() || (is_continuation && word_start == 0))
@@ -3203,8 +3252,11 @@ pub(super) fn build_paragraph_lines(
             // Word's fit test is strict: russian_extremism_prevention_program's
             // line of 467.754pt wraps at 467.75pt and stays at 467.80pt (probe
             // 2026-12-03); the tolerance only absorbs f32 accumulation.
-            let word_closing_pad = if words.is_empty() { closing_pad } else { 0.0 };
-            let mut overflows = proposed_x + ww + word_closing_pad > cur_max + 0.001;
+            // A bordered word ending the line closes its box there, inside a run
+            // or at its end: 88 such lines in run-borders (1.5pt boxes, margin
+            // at 540) end by 538.73, and Word wraps "person’s" out of "every
+            // person’s well-being" rather than end it at 540.2.
+            let mut overflows = proposed_x + ww + border_pad > cur_max + 0.001;
             // The segment after a hyphen break may stay by narrowing the
             // line's spaces, judged like a word after a space: Word 2013+ keeps
             // "x", "12-", "based", "and/or" and "12345/2026" alike, within the
@@ -3256,7 +3308,7 @@ pub(super) fn build_paragraph_lines(
                 if [space_room, line_room]
                     .into_iter()
                     .flatten()
-                    .any(|room| proposed_x + ww + word_closing_pad - cur_max <= room)
+                    .any(|room| proposed_x + ww + border_pad - cur_max <= room)
                 {
                     overflows = false;
                     squeezed_lines.push(lines.len());
@@ -3288,7 +3340,7 @@ pub(super) fn build_paragraph_lines(
             // 1.0pt and 募 0.75pt narrower).
             let dot_hang =
                 if overflows && cjk.hang_punct && !in_right_region && word.ends_with('・') {
-                    let over = proposed_x + ww + word_closing_pad - cur_max;
+                    let over = proposed_x + ww + border_pad - cur_max;
                     over.min(entry.char_width_1000('・') * eff_fs / 4000.0)
                 } else {
                     0.0
@@ -3333,7 +3385,7 @@ pub(super) fn build_paragraph_lines(
                 && let Some(cut) = squeeze_auto_gaps(
                     &mut current_chunks,
                     incoming_gap,
-                    proposed_x + ww + word_closing_pad - cur_max,
+                    proposed_x + ww + border_pad - cur_max,
                     word_w,
                 ) {
                 current_x = current_chunks.last().map_or(0.0, |c| c.x_offset + c.width);
@@ -3350,7 +3402,7 @@ pub(super) fn build_paragraph_lines(
             // "、" half an em narrower and its three gaps 2.0pt for 2.6).
             let (proposed_x, mut overflows) =
                 if overflows && pull_ok && cjk.squeeze_auto_gaps && !in_right_region {
-                    let over = proposed_x + ww + word_closing_pad - cur_max;
+                    let over = proposed_x + ww + border_pad - cur_max;
                     let room = punct_room(&current_chunks);
                     let mut trial = current_chunks.clone();
                     if room > 0.0
@@ -3381,19 +3433,19 @@ pub(super) fn build_paragraph_lines(
                 .last()
                 .filter(|_| !need_space)
                 .and_then(|c| c.text.chars().last());
-            let stop = latin_stop_hangs(word, line_end);
+            let hangs_latin = overflows && cjk.hang_latin && latin_mark_hangs(word, run);
+            let hangs_whole = hangs_latin || cjk.hang_punct && latin_stop_hangs(word, line_end);
             if overflows
-                && cjk.hang_punct
                 && !in_right_region
                 && let Some(mark) = word
                     .chars()
                     .last()
-                    .filter(|c| hangs_past_margin(*c) || stop)
+                    .filter(|c| hangs_whole || cjk.hang_punct && hangs_past_margin(*c))
             {
                 let mark_w = entry.char_width_1000(mark) * eff_fs / 1000.0;
-                let over = proposed_x + ww + word_closing_pad - cur_max;
+                let over = proposed_x + ww + border_pad - cur_max;
                 let cut = match hanging_mark_cut(over, mark_w) {
-                    hang if stop => hang.and(Some(mark_w)),
+                    hang if hangs_whole => hang.and(Some(mark_w)),
                     Some(half) if half < mark_w => Some(half),
                     _ if pull_ok
                         && compress_punctuation(&mut current_chunks, over - mark_w / 2.0, None)
@@ -3452,12 +3504,12 @@ pub(super) fn build_paragraph_lines(
                     &wr,
                     word,
                     original,
-                    line_start_pad,
+                    border_pad,
                     ww,
                     space_rtl,
                     cjk.compress_punct,
                 );
-                current_x = line_start_pad + ww;
+                current_x = border_pad + ww;
                 continue;
             }
 
@@ -3470,6 +3522,14 @@ pub(super) fn build_paragraph_lines(
                 && !in_right_region
                 && right_region_for(lines.len()).is_none()
             {
+                // The word goes on past the mark it was thought to end in.
+                if cjk.hang_latin
+                    && hung_lines.last() == Some(&lines.len())
+                    && let Some(last) = current_chunks.last_mut()
+                {
+                    last.squeeze_mark(-last.punct_compressed);
+                    hung_lines.pop();
+                }
                 let dx = current_chunks[word_start].x_offset;
                 // Under wordWrap=0 the part already placed stays, and the rest
                 // breaks at the line end like a single-run word.
@@ -3597,7 +3657,7 @@ pub(super) fn build_paragraph_lines(
                 };
                 underline_line_end(&mut line, cjk, &pending_spaces, current_x, pending_space_w);
                 lines.push(line);
-                current_x = line_start_pad;
+                current_x = border_pad;
                 // A word too wide for a strip beside a float goes below it
                 // whole (Word example: "charlie" beside a 40pt strip right of a
                 // wrapText=right picture).
@@ -3749,7 +3809,9 @@ pub(super) fn build_paragraph_lines(
                     last.width += dot_lead;
                 }
             }
-            current_x += ww - own_mark_cut;
+            // A hung Latin mark leaves the pen past the margin, so nothing follows
+            // it on this line.
+            current_x += if hangs_latin { ww } else { ww - own_mark_cut };
         }
 
         // Accumulate trailing whitespace for the next run
@@ -4040,14 +4102,22 @@ fn segment_width(runs: &[&Run], seen_fonts: &HashMap<String, FontEntry>) -> f32 
     w
 }
 
-/// The text a tab takes along when it wraps: the segment's words up to its
-/// first space. Word never breaks between a tab and the word after it, but
-/// does at a soft hyphen there, which then shows: the least the line must
+/// The text a tab takes along when it wraps: the segment's text up to its
+/// first line break opportunity, as the line's words are split. Word never
+/// breaks between a tab and the word after it, but does after a hyphen
+/// ("[2]<tab>http://…-phan-" with "mem-pspice" below it in
+/// vietnamese_pspice_solar_module_paper) or an East Asian character
+/// ("[1]<tab>桥梁…" on a line too short for the whole clause), and
+/// at a soft hyphen there, which then shows: the least the line must
 /// hold is the word up to a soft hyphen and its hyphen ("Diagram-" stays after
 /// the tab on a line too short for "Diagrammatically"), or the whole word
 /// where that is narrower ("x<tab>Veri" stays on a line too short for
 /// "x<tab>Ver-").
-fn first_word_width(runs: &[&Run], seen_fonts: &HashMap<String, FontEntry>) -> f32 {
+fn first_word_width(
+    runs: &[&Run],
+    seen_fonts: &HashMap<String, FontEntry>,
+    cjk: &CjkLayout,
+) -> f32 {
     let (mut w, mut least) = (0.0, f32::INFINITY);
     let mut key_buf = String::new();
     let mut prev: Option<char> = None;
@@ -4056,14 +4126,12 @@ fn first_word_width(runs: &[&Run], seen_fonts: &HashMap<String, FontEntry>) -> f
             break;
         }
         let width = run_width(run, seen_fonts, &mut key_buf);
-        for (spaces, piece) in split_preserving_spaces(&run.text) {
-            // East Asian text breaks without a space: Word keeps
-            // "[1]<tab>桥梁…" on a line too short for the whole clause.
-            let east_asian_break = prev.zip(piece.chars().next()).is_some_and(|(a, b)| {
-                breaks_between(a, b)
-                    && (crate::docx::is_east_asian_char(a) || crate::docx::is_east_asian_char(b))
-            });
-            if spaces > 0 || east_asian_break {
+        for (i, (spaces, piece)) in line_words(&run.text, cjk).into_iter().enumerate() {
+            if spaces > 0
+                || prev
+                    .zip(piece.chars().next())
+                    .is_some_and(|(a, b)| a != SOFT_HYPHEN && (i > 0 || breaks_between(a, b)))
+            {
                 break 'runs;
             }
             prev = piece.chars().last();
@@ -4111,21 +4179,22 @@ fn decimal_before_width(runs: &[&Run], seen_fonts: &HashMap<String, FontEntry>) 
     w
 }
 
-/// Ends a tabbed line at a wrap; `tabs` sizes it if only tabs are on it.
+/// Ends a tabbed line at a wrap and starts the next one.
 fn wrap_tabbed_line(
     result_lines: &mut Vec<TextLine>,
     chunks: &mut Vec<WordChunk>,
     justify_from: &mut usize,
     tab_segments: &mut Vec<usize>,
-    tabs: Option<(f32, Option<f32>)>,
+    state: &mut LineState,
 ) {
     let mut line = TextLine {
         justify_from: std::mem::take(justify_from),
         tab_segments: std::mem::take(tab_segments),
         ..finish_line(chunks)
     };
-    line.hold_tabs(tabs);
+    line.hold_tabs(state.tab_line_metrics.take());
     result_lines.push(line);
+    state.new_line();
 }
 
 /// Build TextLines for a paragraph that contains tab characters.
@@ -4297,6 +4366,13 @@ pub(super) fn build_tabbed_line(
     let mut prev_last_char: Option<char> = None;
     // Where the word the next glued run would continue starts in `all_chunks`.
     let mut glued_from: Option<usize> = None;
+    // The next word follows a left tab, to a stop of the paragraph's own, that
+    // opens its line. Word cuts it at the margin when it does not fit there:
+    // probes tabs-compat12/14/15 wrap "abc⇥Photovoltaic-representation" before
+    // the tab and break "⇥Photovolt|aic-representation" below it, though the
+    // word fits a line of its own.
+    // ponytail: a word after a default stop still runs past the margin.
+    let mut cut_word = false;
     let line_max_at = |first: bool| {
         if first {
             max_width + first_line_hanging
@@ -4337,12 +4413,23 @@ pub(super) fn build_tabbed_line(
             if !has_explicit_after {
                 state.current_x += pending_space_w;
             }
+            // The tab stands after the spaces before it: those their own run
+            // does not underline stay bare under an underlined tab
+            // (essential_records_questionnaire: "Date: " then an underlined
+            // tab, Word's line starts a space width past the colon).
+            let mut bare_spaces = if has_explicit_after && pending_space_w > 0.0 {
+                bare_space_width(&pending_spaces)
+            } else {
+                0.0
+            };
             // A positional tab (w:ptab) resolves against the margin box with its own
             // alignment, bypassing the paragraph's tab stops. Left→box left, Center→box
             // center, Right→box right edge. This is what produces Word's left/center/right
             // footer layout that ordinary tab stops can't express here.
             let ptab_align = tab_run_before.and_then(|r| r.ptab_alignment);
-            let (stop, mut effective_tab_target, explicit) = if let Some(palign) = ptab_align {
+            let (mut stop, mut effective_tab_target, mut explicit) = if let Some(palign) =
+                ptab_align
+            {
                 let target = match palign {
                     TabAlignment::Center => max_width / 2.0,
                     TabAlignment::Right => max_width,
@@ -4383,14 +4470,24 @@ pub(super) fn build_tabbed_line(
                 let t = s.position - line_indent;
                 (s, t, explicit)
             };
+            // The spaces before an aligned tab keep their room when they end
+            // before its stop (probe tabs-compat15: "areas ⇥46" wraps where
+            // "areas⇥46" fits by 2pt).
+            let spaced_x = if has_explicit_after
+                && stop.alignment != TabAlignment::Left
+                && state.current_x + pending_space_w <= effective_tab_target
+            {
+                state.current_x + pending_space_w
+            } else {
+                state.current_x
+            };
             let mut seg_start = resolve_tab_aligned_start(
                 &stop,
                 effective_tab_target,
                 seg_runs,
                 seen_fonts,
-                state.current_x,
+                spaced_x,
             );
-            let mut resolved_leader = stop.leader;
 
             // Explicit tab stops may legitimately target positions beyond the
             // paragraph's right indent — TOC entries are a common case where a
@@ -4403,15 +4500,28 @@ pub(super) fn build_tabbed_line(
             // off the page if need be (polish_building's 1216pt stop); from
             // 2013 on a right, centre or decimal stop clamps to the margin
             // (carbon_farming's TOC page numbers) and a left one wraps.
+            // An aligned tab whose first word would run past the margin wraps
+            // with it, whether the stop is past the margin or not:
+            // carbon_farming's "…offsets project⇥46" (12pt number, 4.7pt left)
+            // starts a line with its leader, "…project⇥34" 8pt shorter stays.
+            // A stop on the margin holds the line before 2013 as one past it
+            // does (probe tabs-compat12/14/15: "46" ending 0.2pt past the
+            // margin wraps in all three after a stop 3pt inside it, only in 15
+            // after one on it; the limit is the margin, not the right indent).
+            // Left stops inside the right indent do so too, and from 2013 on
+            // let the line run to the margin (same probes, 1 to 400 twips past
+            // the indent, with or without text; wa_building_regulations' "⇥⇥").
             // Otherwise a tab wraps when it lands past the margin or the word
-            // after it doesn't fit (a default stop on the margin stays:
-            // massachusetts' signature line keeps its fifth tab there).
+            // after it doesn't fit, a default stop past the right indent
+            // included (one on the margin stays: massachusetts' signature
+            // line keeps its fifth tab there).
             // In Word 2010 layout (compat 14) a tab past the margin right after
             // a right, centre or decimal stop whose text fills the line stays
             // too, and what follows it (online probe tabwrap14: `left⇥mid⇥CCPR⇥Z`
             // puts Z at 576pt on a 540pt margin). After a left stop, or a right
             // one short of the line's end, it wraps (corpus dd9c48af48's
-            // header), and in compat 12 (2b4475cba6's).
+            // header), and in compat 12 (2b4475cba6's) unless the stop holds
+            // the line as above.
             let stop_past = effective_tab_target > wrap_limit;
             // A positional tab is no stop: back at the left it starts a line.
             let after_aligned = compat_mode == 14
@@ -4420,32 +4530,43 @@ pub(super) fn build_tabbed_line(
                     .prev_alignment
                     .is_some_and(|a| a != TabAlignment::Left)
                 && text_end + 0.5 >= wrap_limit;
+            let left = stop.alignment == TabAlignment::Left;
+            let margin = wrap_limit.max(line_max);
+            let edge = if left { line_max } else { margin };
+            let holds_line = explicit && (stop_past || effective_tab_target >= edge - 0.01);
+            // One tab on an empty line stays.
+            let mut line_begun = !all_chunks.is_empty() || state.current_x > 0.0;
+            let word_overruns = || {
+                let end = |x: f32| x + first_word_width(seg_runs, seen_fonts, &cjk);
+                if !left {
+                    explicit && end(spaced_x) > margin
+                } else if explicit && effective_tab_target > line_max {
+                    end(seg_start) > margin
+                } else {
+                    end(seg_start) > line_max.max(state.line_reach)
+                }
+            };
             if compat_mode < 15
                 && (state.line_reach == f32::INFINITY
-                    || (explicit && stop_past)
+                    || holds_line
                     || (after_aligned && seg_start > wrap_limit))
             {
                 state.line_reach = f32::INFINITY;
-            } else if explicit && stop_past && stop.alignment != TabAlignment::Left {
+            } else if explicit && stop_past && (!line_begun || (!left && !word_overruns())) {
                 effective_tab_target = wrap_limit;
-                seg_start = resolve_tab_aligned_start(
-                    &stop,
-                    wrap_limit,
-                    seg_runs,
-                    seen_fonts,
-                    state.current_x,
-                );
-            } else if (seg_start > wrap_limit
-                || (stop.alignment == TabAlignment::Left
-                    && seg_start + first_word_width(seg_runs, seen_fonts) > line_max)
-                // §17.3.3.23: a positional tab whose place the text has
-                // passed advances to it on the next line (bench #188
-                // 6b2515b2e1's footer: a left margin ptab after "Page 2 of
-                // 2" starts "Downloaded" at the margin below).
-                || (ptab_align.is_some() && text_end > effective_tab_target + 0.01))
-                // A line of nothing but tabs wraps too (chiseldon's 27 default
-                // tabs take two lines in Word); one tab on an empty line stays.
-                && (!all_chunks.is_empty() || state.current_x > 0.0)
+                seg_start =
+                    resolve_tab_aligned_start(&stop, wrap_limit, seg_runs, seen_fonts, spaced_x);
+            } else if
+            // A line of nothing but tabs wraps too (chiseldon's 27 default
+            // tabs take two lines in Word).
+            line_begun
+                && (seg_start > wrap_limit
+                    // §17.3.3.23: a positional tab whose place the text has
+                    // passed advances to it on the next line (bench #188
+                    // 6b2515b2e1's footer: a left margin ptab after "Page 2 of
+                    // 2" starts "Downloaded" at the margin below).
+                    || (ptab_align.is_some() && text_end > effective_tab_target + 0.01)
+                    || word_overruns())
             {
                 // The overflowing tab moves with its following word.
                 wrap_tabbed_line(
@@ -4453,34 +4574,49 @@ pub(super) fn build_tabbed_line(
                     &mut all_chunks,
                     &mut justify_from,
                     &mut tab_segments,
-                    state.tab_line_metrics.take(),
+                    &mut state,
                 );
                 if let Some(line) = result_lines.last_mut() {
                     underline_line_end(line, cjk, &pending_spaces, text_end, pending_space_w);
                 }
                 soft = None;
-                state.new_line();
                 state.tab_wrapped_line = true;
-                let (new_stop, new_target) = if ptab_align.is_some() {
-                    (stop.clone(), effective_tab_target)
-                } else {
-                    let (s, _) = find_next_tab_stop(0.0, tab_stops, indent_left, default_tab_stop);
-                    let t = s.position - indent_left;
-                    (s, t)
-                };
-                seg_start =
-                    resolve_tab_aligned_start(&new_stop, new_target, seg_runs, seen_fonts, 0.0);
-                resolved_leader = new_stop.leader;
-                effective_tab_target = new_target;
-                state.prev_alignment = Some(new_stop.alignment);
-            } else {
-                state.prev_alignment = Some(stop.alignment);
+                line_begun = false;
+                bare_spaces = 0.0;
+                if ptab_align.is_none() {
+                    (stop, explicit) =
+                        find_next_tab_stop(0.0, tab_stops, indent_left, default_tab_stop);
+                    effective_tab_target = stop.position - indent_left;
+                    if explicit && compat_mode >= 15 {
+                        effective_tab_target = effective_tab_target.min(max_width + indent_right);
+                    }
+                }
+                seg_start = resolve_tab_aligned_start(
+                    &stop,
+                    effective_tab_target,
+                    seg_runs,
+                    seen_fonts,
+                    0.0,
+                );
             }
+            // Whichever way the tab went: the text after it is rounded from
+            // this stop when drawn (`aligned_tab`), not from the one before
+            // (text_align_center_picture's right stop on the margin follows a
+            // centre one).
+            state.prev_alignment = Some(stop.alignment);
+            let line_max = line_max_at(state.is_first_line);
             drop_soft_hyphen(&mut all_chunks, soft);
             pending_space_w = 0.0;
             if stop.alignment != TabAlignment::Left {
                 state.line_reach = state.line_reach.max(effective_tab_target);
+            } else if explicit && effective_tab_target > line_max {
+                state.line_reach = state.line_reach.max(if compat_mode < 15 {
+                    f32::INFINITY
+                } else {
+                    line_max + indent_right
+                });
             }
+            cut_word = explicit && stop.alignment == TabAlignment::Left && !line_begun;
             if let Some(tab_run) = tab_run_before {
                 let entry = seen_fonts
                     .get(font_key_buf(tab_run, &mut key_buf))
@@ -4499,14 +4635,14 @@ pub(super) fn build_tabbed_line(
             tab_segments.push(all_chunks.len());
 
             // Draw leader fill between end of previous text and start of aligned text
-            let leader = resolved_leader;
 
             // Tab runs with `<w:u>` render the tab gap as an underlined line
             // (Word pattern for signature/HR lines). Emit a decoration-only
             // chunk so the underline decoration pass picks it up.
+            let underline_from = state.current_x + bare_spaces;
             if let Some(tab_run) = tab_run_before
                 && tab_run.underline
-                && seg_start > state.current_x + 0.01
+                && seg_start > underline_from + 0.01
             {
                 // A tab alone on its line, only tabs and spaces up to
                 // its break or mark, underlines at its own size, not
@@ -4531,7 +4667,10 @@ pub(super) fn build_tabbed_line(
                         .or_else(|| runs.iter().find(|r| !r.font_name.is_empty()))
                         .unwrap_or(tab_run)
                 };
-                let key = font_key_buf(font_run, &mut key_buf);
+                // The line is the tab's own face's, whatever the text around
+                // it (essential_records_questionnaire: a regular Arial 8pt tab
+                // after bold text draws 0.5pt, a bold one 0.75pt).
+                let key = font_key_buf(tab_run, &mut key_buf);
                 let entry = seen_fonts.get(key).expect("font registered");
                 let eff_fs = effective_font_size(tab_run, entry).max(font_run.font_size);
                 all_chunks.push(WordChunk::tab_underline(
@@ -4540,12 +4679,12 @@ pub(super) fn build_tabbed_line(
                     tab_run.underline_color.or(tab_run.color),
                     tab_run.underline_style,
                     tab_run.border.clone(),
-                    state.current_x,
-                    seg_start - state.current_x,
+                    underline_from,
+                    seg_start - underline_from,
                 ));
             }
 
-            if let Some(leader_char) = leader {
+            if let Some(leader_char) = stop.leader {
                 // The leader takes the tab character's own font, size and
                 // colour (example: a 20pt tab between 10pt words draws 20pt dots).
                 let font_run: Option<&Run> = tab_run_before
@@ -4647,9 +4786,8 @@ pub(super) fn build_tabbed_line(
                             &mut all_chunks,
                             &mut justify_from,
                             &mut tab_segments,
-                            state.tab_line_metrics.take(),
+                            &mut state,
                         );
-                        state.new_line();
                     }
                     all_chunks.push(WordChunk::image(
                         pdf_name,
@@ -4758,7 +4896,7 @@ pub(super) fn build_tabbed_line(
                 // Word continues previous word across run boundary (no whitespace
                 // between) unless the two characters could break inside one run:
                 // a font split between "，" and "57" is a break (issue #163).
-                let is_continuation = seg_first
+                let mut is_continuation = seg_first
                     && !applied_space
                     && !all_chunks.is_empty()
                     && soft.is_none()
@@ -4766,7 +4904,7 @@ pub(super) fn build_tabbed_line(
                         .zip(shown.chars().next())
                         .is_some_and(|(a, b)| breaks_between(a, b));
                 let cur_line_max = line_max_at(state.is_first_line);
-                let word_x = state.current_x - soft.unwrap_or(0.0);
+                let mut word_x = state.current_x - soft.unwrap_or(0.0);
                 let limit = cur_line_max.max(state.line_reach);
                 let may_wrap = !all_chunks.is_empty() && !is_continuation;
                 if word_x + ww > limit && may_wrap && source.ends_with(SOFT_HYPHEN) {
@@ -4779,6 +4917,36 @@ pub(super) fn build_tabbed_line(
                         limit - word_x,
                         false,
                     );
+                }
+                if std::mem::take(&mut cut_word)
+                    && !applied_space
+                    && word_x > 0.0
+                    && word_x + ww > limit
+                {
+                    let fits = source
+                        .char_indices()
+                        .map(|(i, c)| i + c.len_utf8())
+                        .take_while(|&end| {
+                            word_x + width(&shown_word(run, &source[..end])) <= limit
+                        })
+                        .last();
+                    if let Some(end) = fits {
+                        words.push_front((0, &source[end..]));
+                        source = &source[..end];
+                        shown = shown_word(run, source);
+                        ww = width(&shown);
+                    } else {
+                        // The tab keeps the line to itself.
+                        wrap_tabbed_line(
+                            &mut result_lines,
+                            &mut all_chunks,
+                            &mut justify_from,
+                            &mut tab_segments,
+                            &mut state,
+                        );
+                        is_continuation = false;
+                        word_x = 0.0;
+                    }
                 }
                 let word: &str = &shown;
                 let original = run.caps.then_some(source);
@@ -4817,13 +4985,12 @@ pub(super) fn build_tabbed_line(
                         &mut all_chunks,
                         &mut justify_from,
                         &mut tab_segments,
-                        state.tab_line_metrics.take(),
+                        &mut state,
                     );
                     // The stop that opened this segment belongs to the line
                     // just finished: the next tab resolves from the wrapped
                     // word's own end (Word keeps "Hub<tab>30<tab>$45" on the
                     // continuation line of a tab-separated inventory list).
-                    state.new_line();
                     if let Some(moved) = glued_start {
                         let shift = moved[0].x_offset;
                         all_chunks.extend(moved.into_iter().map(|mut c| {
@@ -4990,6 +5157,7 @@ mod tests {
             dash_nbsp_breaks: true,
             squeeze_auto_gaps: false,
             hang_punct: false,
+            hang_latin: false,
             squeeze_line: false,
             line_reserve: 0.0,
             expand_shift_return: true,
@@ -5102,30 +5270,7 @@ mod tests {
                 None,
                 None,
                 None,
-                CjkLayout {
-                    auto_space: false,
-                    compress_punct: false,
-                    punct_pull: false,
-                    punct_cut_last: false,
-                    balance_sbdb: false,
-                    punct_pull_free_ratio: 0.0,
-                    punct_pull_free_em: 0.0,
-                    squeeze_spaces: true,
-                    hyphen_breaks: true,
-                    dash_nbsp_breaks: true,
-                    squeeze_auto_gaps: false,
-                    hang_punct: false,
-                    punct_half_out: false,
-                    expand_shift_return: true,
-                    ul_trail_space: false,
-                    squeeze_line: false,
-                    line_reserve: 0.0,
-                    bidi: false,
-                    shaped_kerning: false,
-                    space_share: 0.0,
-                    break_words: false,
-                    ideograph_breaks: true,
-                },
+                plain_layout(true),
             )
             .len()
         };
@@ -5424,6 +5569,26 @@ mod tests {
     }
 
     #[test]
+    fn fixed_width_spaces_stay_inside_their_word() {
+        assert_eq!(
+            split_preserving_spaces("York University\u{2009}ProQuest Publishing"),
+            vec![
+                (0, "York"),
+                (1, "University\u{2009}ProQuest"),
+                (1, "Publishing")
+            ]
+        );
+        let glued = "\u{2000}\u{2001}\u{2004}\u{2006}\u{2007}\u{2008}\u{200a}\u{202f}\u{205f}";
+        for c in glued.chars() {
+            assert_eq!(split_preserving_spaces(&format!("a{c}b")).len(), 1, "{c:?}");
+            assert!(!breaks_between(c, 'b'), "{c:?}");
+        }
+        for c in ['\u{2002}', '\u{2003}', '\u{2005}', '\u{200b}'] {
+            assert_eq!(split_preserving_spaces(&format!("a{c}b")).len(), 2, "{c:?}");
+        }
+    }
+
+    #[test]
     fn glued_spaces_stay_one_word() {
         let words: Vec<&str> = split_preserving_spaces("\u{FEFF}\u{2002}\u{2002}\u{FEFF}")
             .into_iter()
@@ -5490,6 +5655,37 @@ mod tests {
         );
         assert!(!breaks_between('.', '('));
         assert!(!breaks_between(')', '('));
+    }
+
+    #[test]
+    fn closing_marks_keep_the_opening_bracket_after_them() {
+        for text in ["[approves][specifies", "ends[.][;", "China….[Moreover]"] {
+            assert_eq!(split_preserving_spaces(text), vec![(0, text)]);
+        }
+        for mark in ",;:!?%/*&”’»".chars() {
+            assert!(!breaks_between(mark, '('), "{mark}(");
+            assert!(!breaks_between(mark, '['), "{mark}[");
+        }
+        assert!(breaks_between('-', '('));
+        assert!(!breaks_between('/', '*'));
+        assert!(!breaks_between('/', '_'));
+    }
+
+    #[test]
+    fn an_em_dash_breaks_after_never_before() {
+        assert_eq!(
+            split_preserving_spaces("subsection (2B)—90 days"),
+            vec![(0, "subsection"), (1, "(2B)—"), (0, "90"), (1, "days")]
+        );
+        assert_eq!(
+            split_preserving_spaces("encoded form —by"),
+            vec![(0, "encoded"), (1, "form"), (1, "—"), (0, "by")]
+        );
+        assert!(!breaks_between('r', '—'));
+        assert!(!breaks_between('4', '—'));
+        assert!(breaks_between('中', '—'));
+        assert!(breaks_between('）', '—'));
+        assert!(!breaks_between('—', '—'));
     }
 
     #[test]
@@ -5779,6 +5975,42 @@ mod tests {
             .collect();
         assert_eq!(texts, vec![vec!["aaaa"], vec!["bbb", "ccc"]]);
         assert_eq!(lines[1].chunks[0].x_offset, 0.0);
+    }
+
+    #[test]
+    fn a_bordered_word_inside_its_run_ends_a_line_only_with_room_for_the_box() {
+        let fonts = HashMap::from([("Arial".to_string(), FontEntry::stub())]);
+        let runs = [Run {
+            text: "aaaa bbb cc".to_string(),
+            border: Some(crate::model::ParagraphBorder {
+                width_pt: 1.5,
+                space_pt: 0.0,
+                color: [0; 3],
+                style: Default::default(),
+            }),
+            ..make_run(10.0, VertAlign::Baseline, false)
+        }];
+        let layout = |width: f32| {
+            build_paragraph_lines(
+                &runs,
+                &fonts,
+                width,
+                0.0,
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                plain_layout(false),
+            )
+        };
+        let line = &layout(100.0)[0].chunks;
+        let end = line[1].x_offset + line[1].width;
+        // The words inside the box stay a plain space apart.
+        let space = FontEntry::stub().space_width(10.0);
+        assert!((line[1].x_offset - line[0].x_offset - line[0].width - space).abs() < 0.001);
+        assert_eq!(layout(end + 1.4)[0].chunks.len(), 1);
+        assert_eq!(layout(end + 1.6)[0].chunks.len(), 2);
     }
 
     #[test]
@@ -6247,9 +6479,275 @@ mod tests {
     }
 
     #[test]
+    fn an_underlined_tab_leaves_the_bare_spaces_before_it_bare() {
+        let run = |text: &str, underline: bool| Run {
+            text: text.to_string(),
+            underline,
+            is_tab: text.is_empty(),
+            ..make_run(10.0, VertAlign::Baseline, false)
+        };
+        let mut fonts = HashMap::new();
+        fonts.insert("Arial".to_string(), FontEntry::stub());
+        let stops = [TabStop {
+            position: 100.0,
+            alignment: TabAlignment::Right,
+            leader: None,
+        }];
+        // The tab's underline (x, width) after "aaaa" and one space, 5pt a
+        // character.
+        let tab_line = |space_underlined: bool| {
+            let runs = [
+                run("aaaa", false),
+                run(" ", space_underlined),
+                run("", true),
+            ];
+            let lines = build_tabbed_line(
+                &runs,
+                &fonts,
+                &stops,
+                0.0,
+                200.0,
+                0.0,
+                0.0,
+                &HashMap::new(),
+                &HashMap::new(),
+                36.0,
+                &[],
+                15,
+                plain_layout(false),
+            );
+            let tab = lines[0]
+                .chunks
+                .iter()
+                .find(|c| c.underline && c.text.is_empty())
+                .expect("tab underline");
+            (tab.x_offset, tab.width)
+        };
+        assert_eq!(tab_line(false), (25.0, 75.0));
+        assert_eq!(tab_line(true), (20.0, 80.0));
+    }
+
+    #[test]
+    fn an_underlined_tab_draws_its_own_faces_line() {
+        let mut fonts = HashMap::new();
+        fonts.insert("Arial".to_string(), FontEntry::stub());
+        fonts.insert(
+            "Arial/B".to_string(),
+            FontEntry {
+                pdf_name: "F2".to_string(),
+                ..FontEntry::stub()
+            },
+        );
+        let runs = [
+            Run {
+                text: "aaaa".to_string(),
+                bold: true,
+                ..make_run(8.0, VertAlign::Baseline, false)
+            },
+            Run {
+                is_tab: true,
+                underline: true,
+                ..make_run(8.0, VertAlign::Baseline, false)
+            },
+        ];
+        let lines = build_tabbed_line(
+            &runs,
+            &fonts,
+            &[],
+            0.0,
+            200.0,
+            0.0,
+            0.0,
+            &HashMap::new(),
+            &HashMap::new(),
+            36.0,
+            &[],
+            15,
+            plain_layout(false),
+        );
+        let tab = lines[0]
+            .chunks
+            .iter()
+            .find(|c| c.underline && c.text.is_empty())
+            .expect("tab underline");
+        assert_eq!(tab.pdf_font, "F1");
+    }
+
+    #[test]
     fn test_effective_font_size_baseline() {
         let run = make_run(12.0, VertAlign::Baseline, false);
         assert_eq!(effective_font_size(&run, &FontEntry::stub()), 12.0);
+    }
+
+    /// The lines of `text` (stub glyphs and spaces 5pt at 10pt) on a line of
+    /// 100pt with one stop and default stops every 36pt: the words of each,
+    /// "|" between them, and where the last one ends.
+    fn tabbed_lines(
+        text: &str,
+        (position, alignment): (f32, TabAlignment),
+        indent_right: f32,
+        compat: u32,
+    ) -> Vec<(String, f32)> {
+        let mut runs = Vec::new();
+        for (i, part) in text.split('\t').enumerate() {
+            if i > 0 {
+                runs.push(Run {
+                    is_tab: true,
+                    ..make_run(10.0, VertAlign::Baseline, false)
+                });
+            }
+            runs.push(Run {
+                text: part.to_string(),
+                ..make_run(10.0, VertAlign::Baseline, false)
+            });
+        }
+        build_tabbed_line(
+            &runs,
+            &HashMap::from([("Arial".to_string(), FontEntry::stub())]),
+            &[TabStop {
+                position,
+                alignment,
+                leader: None,
+            }],
+            0.0,
+            100.0,
+            indent_right,
+            0.0,
+            &HashMap::new(),
+            &HashMap::new(),
+            36.0,
+            &[],
+            compat,
+            plain_layout(false),
+        )
+        .iter()
+        .map(|l| {
+            let words: Vec<&str> = l.chunks.iter().map(|c| c.text.as_str()).collect();
+            let end = l.chunks.last().map_or(0.0, |c| c.x_offset + c.width);
+            (words.join("|"), end)
+        })
+        .collect()
+    }
+
+    fn line_of(words: &str, end: f32) -> (String, f32) {
+        (words.to_string(), end)
+    }
+
+    #[test]
+    fn text_after_a_stop_on_the_margin_is_aligned_to_that_stop() {
+        let runs = ["a", "", "b", "", "cc"].map(|text| Run {
+            text: text.to_string(),
+            is_tab: text.is_empty(),
+            ..make_run(10.0, VertAlign::Baseline, false)
+        });
+        let stop = |position, alignment| TabStop {
+            position,
+            alignment,
+            leader: None,
+        };
+        // On the margin (held before Word 2013) and past it (clamped after).
+        for (position, compat) in [(100.0, 12), (100.0, 14), (100.0, 15), (130.0, 15)] {
+            let lines = build_tabbed_line(
+                &runs,
+                &HashMap::from([("Arial".to_string(), FontEntry::stub())]),
+                &[
+                    stop(50.0, TabAlignment::Center),
+                    stop(position, TabAlignment::Right),
+                ],
+                0.0,
+                100.0,
+                0.0,
+                0.0,
+                &HashMap::new(),
+                &HashMap::new(),
+                36.0,
+                &[],
+                compat,
+                plain_layout(false),
+            );
+            let last = lines[0].chunks.last().unwrap();
+            assert_eq!((lines.len(), last.x_offset), (1, 90.0));
+            assert_eq!(last.aligned_tab, Some((100.0, TabAlignment::Right)));
+        }
+    }
+
+    #[test]
+    fn a_left_stop_in_the_right_indent_keeps_its_line() {
+        for compat in [12, 14, 15] {
+            let lines = |text, stop| tabbed_lines(text, (stop, TabAlignment::Left), 40.0, compat);
+            assert_eq!(lines("ab\t", 100.05), [line_of("ab", 10.0)]);
+            assert_eq!(lines("ab\tc", 100.05), [line_of("ab|c", 105.05)]);
+            assert_eq!(lines("ab\tc", 120.0), [line_of("ab|c", 125.0)]);
+            // A default stop there wraps: 108pt, past the 100pt.
+            assert_eq!(lines("ab\tc\t", 90.0).len(), 2);
+        }
+        // The text after it runs to the margin from Word 2013 on, off the
+        // page before.
+        let text = "ab\tcc dd ee";
+        let lines = |compat| tabbed_lines(text, (110.0, TabAlignment::Left), 40.0, compat);
+        assert_eq!(lines(14), [line_of("ab|cc|dd|ee", 150.0)]);
+        assert_eq!(lines(15), [line_of("ab|cc|dd", 135.0), line_of("ee", 10.0)]);
+    }
+
+    #[test]
+    fn a_word_after_a_tab_that_opens_its_line_is_cut_at_the_margin() {
+        for compat in [12, 14, 15] {
+            assert_eq!(
+                tabbed_lines("ab\taaaaaa", (85.0, TabAlignment::Left), 0.0, compat),
+                [
+                    line_of("ab", 10.0),
+                    line_of("aaa", 100.0),
+                    line_of("aaa", 15.0)
+                ]
+            );
+        }
+        // Not a letter fits after a stop on or past the margin.
+        for stop in [100.0, 130.0] {
+            let lines = |compat| tabbed_lines("ab\tc", (stop, TabAlignment::Left), 0.0, compat);
+            assert_eq!(
+                lines(15),
+                [line_of("ab", 10.0), line_of("", 0.0), line_of("c", 5.0)]
+            );
+            assert_eq!(lines(14), [line_of("ab|c", stop + 5.0)]);
+        }
+    }
+
+    #[test]
+    fn text_after_a_tab_breaks_at_its_first_hyphen() {
+        // Only "aaaa-" must fit after the tab for it to stay on its line.
+        let run = Run {
+            text: "aaaa-aaaaaaaaaaaaaaaa".to_string(),
+            ..make_run(10.0, VertAlign::Baseline, false)
+        };
+        let fonts = HashMap::from([("Arial".to_string(), FontEntry::stub())]);
+        let first = |hyphen_breaks| {
+            let cjk = CjkLayout {
+                hyphen_breaks,
+                ..plain_layout(false)
+            };
+            first_word_width(&[&run], &fonts, &cjk)
+        };
+        assert_eq!(first(true), 25.0);
+        assert_eq!(first(false), 105.0);
+    }
+
+    #[test]
+    fn right_tab_wraps_with_a_number_that_would_pass_the_margin() {
+        let lines = |chars: usize, tail: &str, stop: f32, compat| {
+            let text = format!("{}{tail}\t46", "x".repeat(chars));
+            let lines = tabbed_lines(&text, (stop, TabAlignment::Right), 0.0, compat);
+            (lines.len(), lines.last().unwrap().1)
+        };
+        // "46" fits after 90pt of text and not after 95pt; a space counts.
+        for (stop, compat) in [(97.0, 12), (97.0, 14), (97.0, 15), (100.0, 15), (130.0, 15)] {
+            assert_eq!(lines(18, "", stop, compat), (1, 100.0), "{stop} {compat}");
+            let wrapped = (2, stop.min(100.0));
+            assert_eq!(lines(19, "", stop, compat), wrapped, "{stop} {compat}");
+        }
+        assert_eq!(lines(18, " ", 100.0, 15), (2, 100.0));
+        // Before Word 2013 layout a stop on or past the margin holds the line.
+        assert_eq!(lines(19, "", 100.0, 14), (1, 105.0));
+        assert_eq!(lines(19, "", 130.0, 14), (1, 130.0));
     }
 
     #[test]
@@ -6692,6 +7190,54 @@ mod tests {
         let lines = build(end - 0.2 * em, false);
         let comma = lines[0].chunks.iter().find(|c| c.text.ends_with('、'));
         assert!(near(comma.unwrap().punct_compressed, 0.2 * em));
+    }
+
+    #[test]
+    fn a_latin_mark_hangs_whole_under_an_east_asian_language() {
+        let fonts = HashMap::from([("Arial".to_string(), FontEntry::stub())]);
+        let build = |texts: &[&str], width: f32, lang: Option<&str>, hang_latin: bool| {
+            let runs: Vec<Run> = (texts.iter())
+                .map(|t| Run {
+                    text: t.to_string(),
+                    text_lang_east_asia: lang.map(Into::into),
+                    ..make_run(10.0, VertAlign::Baseline, false)
+                })
+                .collect();
+            let layout = CjkLayout {
+                hang_latin,
+                ..plain_layout(false)
+            };
+            build_paragraph_lines(
+                &runs,
+                &fonts,
+                width,
+                0.0,
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                layout,
+            )
+        };
+        let mark = FontEntry::stub().char_width_1000(',') / 100.0;
+        let zh = Some("zh-CN");
+        let end = build(&["aa bbb,"], 1000.0, zh, true)[0].total_width;
+        for over in [0.1, 0.5, 0.9] {
+            let width = end - over * mark;
+            let lines = build(&["aa bbb,"], width, zh, true);
+            assert_eq!(lines.len(), 1, "{over}");
+            assert!(lines[0].hangs_mark && (lines[0].total_width - (end - mark)).abs() < 1e-3);
+            assert_eq!(build(&["aa bbb»"], width, zh, true).len(), 2);
+            assert_eq!(build(&["aa bbb,"], width, Some("en-US"), true).len(), 2);
+            assert_eq!(build(&["aa bbb,"], width, None, true).len(), 2);
+            assert_eq!(build(&["aa bbb,"], width, zh, false).len(), 2);
+        }
+        assert_eq!(build(&["aa bbb,"], end - 1.2 * mark, zh, true).len(), 2);
+        // The next run carries the word on: it wraps whole, its comma undone.
+        let lines = build(&["aa bbb,", "c"], end - 0.5 * mark, zh, true);
+        assert!(lines.len() == 2 && !lines[0].hangs_mark);
+        assert!(lines[1].chunks.iter().all(|c| c.punct_compressed == 0.0));
     }
 
     #[test]

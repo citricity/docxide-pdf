@@ -1653,19 +1653,20 @@ pub(super) fn render_paragraph_block(
 
     for tb in &para.textboxes {
         // A band keeps the lines out by itself (`step_below_bands`).
+        let by_lines = tb.wrap_type.wraps_by_polygon();
         let reserve = tb.v_relative_from == VRelativeFrom::Paragraph
             && !hangs_below_anchor(tb, para, col_w, ctx)
             && match tb.wrap_type {
                 WrapType::TopAndBottom => true,
-                WrapType::Square => {
+                WrapType::Square | WrapType::Tight | WrapType::Through => {
                     textbox_room_beside(tb, para, sp, (col_x, col_w), text_width, state.pb.sheet())
                         .is_some_and(|room| room < MIN_EMPTY_STRIP)
                 }
-                _ => false,
+                WrapType::None => false,
             };
         if reserve {
-            let tb_bottom =
-                tb.v_offset_pt + textbox_render::textbox_height(tb, ctx) + tb.dist_bottom;
+            let h = textbox_render::textbox_height(tb, ctx);
+            let tb_bottom = tb.v_offset_pt + h + tb.dist_bottom;
             match tb.v_relative_from {
                 // The offset counts from above the paragraph's own space
                 // before, which already sits above the content. An empty
@@ -1683,6 +1684,25 @@ pub(super) fn render_paragraph_block(
                         tb_bottom
                     };
                     content_h = content_h.max(h);
+                }
+                // Tight and through wrapping with no room beside the box move
+                // the first line down by whole lines, text or mark alike
+                // (podenzana's banner over a line of spaces).
+                // ponytail: a box that starts below the first line only
+                // reserves its height; its later lines are not stepped.
+                _ if by_lines => {
+                    let before = own_space_before(inter_gap, state.prev_space_after);
+                    let (top, bottom) = positioning::textbox_wrap_extent(tb, h);
+                    let area = (tb.v_offset_pt + top, tb.v_offset_pt + bottom);
+                    let drop = positioning::lines_past_wrap_area(before, line_h, area);
+                    content_h = if drop == 0.0 || (text_empty && para.image.is_some()) {
+                        content_h.max(area.1 - before)
+                    } else if text_empty {
+                        content_h.max(drop + lines_h)
+                    } else {
+                        text_drop = text_drop.max(drop);
+                        content_h.max(lines_h + text_drop)
+                    };
                 }
                 _ => {
                     let before = own_space_before(inter_gap, state.prev_space_after);
@@ -1761,6 +1781,12 @@ pub(super) fn render_paragraph_block(
     };
     let (bottom_bdr, bottom_band) = bottom_border(para, next_para.filter(|_| bottom_collapses));
     let bdr_bottom_pad = bottom_band.0 + bottom_bdr.map_or(0.0, |b| b.extent() / 2.0);
+    // Where the frame this paragraph ends has its stated bottom.
+    let frame_floor = (state.pb.frame_floor).filter(|_| {
+        let next_frame =
+            block_para(section_blocks, block_idx + 1).and_then(|p| p.frame_props.as_ref());
+        para.frame_props.is_some() && next_frame != para.frame_props.as_ref()
+    });
     // Full extent of bottom border below content (to border bottom edge)
     let bdr_bottom_extent = bottom_band.1;
     // A part that ends a page leaves room for the paragraph's bottom band
@@ -1875,10 +1901,7 @@ pub(super) fn render_paragraph_block(
             // An exact or at-least box is the whole first line (issue #145's
             // heading moves with its 40pt-exact successor); an auto multiple's
             // extra leading may hang past the margin like `last_line_lead`.
-            let first_ls = match next_ls {
-                LineSpacing::Auto(_) => LineSpacing::Auto(1.0),
-                boxed => boxed,
-            };
+            let first_ls = helpers::fit_spacing(next_ls);
             // A picture makes its line as tall as itself (issue #146: a
             // heading kept with an 80pt picture under a 14pt line moves with
             // it); a paragraph of one picture holds it in `image`, not a run.
@@ -2093,6 +2116,14 @@ pub(super) fn render_paragraph_block(
     // frame-moves-shared-tall: the next block opens the next page).
     let in_flow_frame = flow_frame_of(para).is_some();
     let mut moved = false;
+    let room_under = |state: &LayoutState, gap: f32| {
+        state.pb.slot_top
+            - gap
+            - text_drop
+            - bdr_top_pad
+            - split_bottom_reserve
+            - state.effective_margin_bottom
+    };
     while !in_flow_frame
         && (!at_page_top || lines.len() > 1)
         && (moved
@@ -2144,12 +2175,7 @@ pub(super) fn render_paragraph_block(
             lines_h += gaps - planned_gaps;
             planned_gaps = gaps;
         }
-        let available = state.pb.slot_top
-            - inter_gap
-            - text_drop
-            - bdr_top_pad
-            - split_bottom_reserve
-            - state.effective_margin_bottom;
+        let available = room_under(state, inter_gap);
         let mut lines_that_fit = fit_in(
             &lines,
             &line_fn_extra,
@@ -2356,6 +2382,7 @@ pub(super) fn render_paragraph_block(
             // The column ends below the lines that stay (its separator reaches them).
             state.pb.slot_top -=
                 bdr_top_pad + text_drop + lines_height(first_part, line_h, para_metrics);
+            state.pb.count_lines(first_part.len());
             bookmarks::mark(
                 &mut state.pb.links,
                 &para.bookmarks,
@@ -2742,6 +2769,7 @@ pub(super) fn render_paragraph_block(
                 state.pb.end_tag();
 
                 state.pb.slot_top -= lines_height(chunk, line_h, para_metrics) + extra_drop;
+                state.pb.count_lines(chunk.len());
                 start += chunk.len();
                 let last_chunk = start >= lines.len();
                 let mut ids = line_footnote_ids(chunk);
@@ -2794,10 +2822,20 @@ pub(super) fn render_paragraph_block(
         // examples: a 100pt box and its anchor's text start 280pt right in the
         // second of two 200pt columns, at its top after a 24pt space after; a
         // paragraph beside an earlier box moved on by widow control takes the
-        // next column's or page's full measure).
+        // next column's or page's full measure). So does one the new column
+        // cannot hold either: it splits there or goes on to the next page
+        // (Word probes: a balanced region grows until its six kept lines fit
+        // column 2).
         let new_page = state.pb.page_count() != page;
         let earlier_floats = poly_line_geom.is_some() && !own_zone_set;
-        if (own_zone_set || earlier_floats)
+        let too_tall = !new_page
+            && fit_in(
+                &lines,
+                &line_fn_extra,
+                room_under(state, 0.0),
+                state.pb.col_fn_reserved > 0.0,
+            ) < lines.len();
+        if (own_zone_set || earlier_floats || too_tall)
             && ((col_geometry[state.current_col].0 - col_x).abs() > 0.01
                 || (new_page && earlier_floats))
             && !para.page_break_before
@@ -2998,34 +3036,38 @@ pub(super) fn render_paragraph_block(
     // floating shapes spans paragraphs.
     let page = state.pb.all_contents.len();
     let sheet = state.pb.sheet();
-    render_floating_images(
-        &render_images,
-        |_| true,
-        state.global_block_idx,
-        &images.floating_image_pdf_names,
-        &images.effect_floating_names,
-        sp,
-        col_x,
-        col_w,
-        text_width,
-        anchor,
-        &mut state.pb.behind_shapes,
-        &mut state.pb.deferred_shapes,
-        &mut state.pb.tags,
-        page,
-        sheet,
-    );
-    for tb in &para.textboxes {
-        render_para_textbox(
-            tb,
-            para,
-            anchor,
+    // Equal heights keep the order they are pushed in (`flush_page`).
+    let box_seqs: Vec<u32> = para.textboxes.iter().map(|tb| tb.anchor_seq).collect();
+    for i in 0..=para.textboxes.len() {
+        render_floating_images(
+            &render_images,
+            |fi| positioning::picture_slot(fi.anchor_seq, &box_seqs) == i,
+            state.global_block_idx,
+            &images.floating_image_pdf_names,
+            &images.effect_floating_names,
             sp,
-            (col_x, col_w),
+            col_x,
+            col_w,
             text_width,
-            ctx,
-            &mut state.pb,
+            anchor,
+            &mut state.pb.behind_shapes,
+            &mut state.pb.deferred_shapes,
+            &mut state.pb.tags,
+            page,
+            sheet,
         );
+        if let Some(tb) = para.textboxes.get(i) {
+            render_para_textbox(
+                tb,
+                para,
+                anchor,
+                sp,
+                (col_x, col_w),
+                text_width,
+                ctx,
+                &mut state.pb,
+            );
+        }
     }
 
     // Draw paragraph shading (background), extending outward to match borders
@@ -3465,6 +3507,13 @@ pub(super) fn render_paragraph_block(
         let bdr = &para.borders;
         let box_top = state.pb.slot_top - bdr_top_half_band;
         let box_bottom = state.pb.slot_top - bdr_top_pad - content_h - bdr_bottom_pad;
+        // A frame's box is the frame: under a stated height taller than its
+        // paragraphs the bottom rule ends on the frame's bottom edge (Word
+        // example, catholic_school_workbook_victoria: one-line boxes in
+        // 78.75pt frames measure 78.78pt over their top and bottom rules).
+        let box_bottom = frame_floor.map_or(box_bottom, |floor| {
+            box_bottom.min(floor + bottom_bdr.map_or(0.0, |b| b.extent() / 2.0))
+        });
         // Word puts a side border's inner edge its space plus 1.47pt (left) or
         // 1.73pt (right) outside the text, whatever its width (online export
         // probes: sz 4/12/24 × space 0/4/12, with and without indents).
@@ -3572,6 +3621,10 @@ pub(super) fn render_paragraph_block(
     }
 
     state.pb.slot_top -= content_h + bdr_top_pad + bdr_bottom_extent;
+    state.pb.count_lines(lines.len().max(1));
+    if let Some(floor) = frame_floor {
+        state.pb.slot_top = state.pb.slot_top.min(floor);
+    }
     bookmarks::mark(
         &mut state.pb.links,
         &para.bookmarks,

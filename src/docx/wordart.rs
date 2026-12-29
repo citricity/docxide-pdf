@@ -4,9 +4,14 @@ use crate::model::{
 };
 
 use super::color::{apply_color_transforms, parse_color_transforms, resolve_dml_color};
-use super::styles::{StylesInfo, ThemeFonts};
+use super::styles::ThemeFonts;
 use super::textbox::parse_avlst;
-use super::vml_shape::{parse_vml_box_style, parse_vml_color, vml_style_prop};
+use super::vml_object::{
+    vml_fraction, vml_off, vml_on, vml_wrap_dists, vml_wrap_polygon, vml_wrap_type,
+};
+use super::vml_shape::{
+    parse_vml_box_style, parse_vml_color, vml_shapetype, vml_stroke, vml_style_prop,
+};
 use super::{
     W14_NS, angle_attr, dml as find_dml, emu_attr_opt, find_child, frac_attr, parse_hex_color,
     parse_pt, resolve_theme_color_key,
@@ -146,11 +151,65 @@ pub(super) fn parse_text_glow(rpr: roxmltree::Node, theme: &ThemeFonts) -> Optio
     Some(TextGlow { color, radius_pt })
 }
 
+/// A VML shape's stroke as its WordArt's outline: black, 0.75pt and round
+/// at the corners unless written otherwise, none with `stroked="f"`.
+/// podenzana's banner (strokeweight 1.25pt, no `v:stroke`): Word strokes
+/// each glyph's outline 1.25pt wide in black with round joins, centred on it.
+fn vml_text_outline(shape: roxmltree::Node) -> Option<TextOutline> {
+    let stroke = |node| find_child(node, "stroke", super::VML_NS);
+    let off = stroke(shape).is_some_and(|s| vml_off(s.attribute("on")));
+    if off || vml_off(shape.attribute("stroked")) {
+        return None;
+    }
+    // The join is the shape's own or its type's (the text box type's is
+    // miter), VML's default being round.
+    let join_of = |node| stroke(node)?.attribute("joinstyle");
+    let join = join_of(shape).or_else(|| join_of(vml_shapetype(shape)?));
+    let (color, width_pt) = vml_stroke(shape);
+    Some(TextOutline {
+        width_pt,
+        color,
+        round_join: join.is_none_or(|j| j == "round"),
+    })
+}
+
+/// A VML shape's `v:shadow` under its WordArt: a sharp copy of the filled
+/// glyphs, gray and 2pt right and down unless written otherwise. podenzana's
+/// banner (`on="t" color="#900"`): Word fills each glyph again in 0.6 0 0,
+/// 2.00pt right and 2.00pt down, under the fill and with no stroke of its own.
+/// ponytail: the double, perspective and emboss types are not drawn.
+fn vml_text_shadow(shape: roxmltree::Node) -> Option<TextShadow> {
+    let shadow = find_child(shape, "shadow", super::VML_NS)?;
+    let single = matches!(shadow.attribute("type"), None | Some("single"));
+    if !vml_on(shadow.attribute("on")) || !single {
+        return None;
+    }
+    let mut offset = (shadow.attribute("offset").unwrap_or(""))
+        .split(',')
+        .map(parse_pt);
+    let mut next = || offset.next().flatten().unwrap_or(2.0);
+    let (right, down) = (next(), next());
+    Some(TextShadow {
+        color: shadow
+            .attribute("color")
+            .and_then(parse_vml_color)
+            .unwrap_or([128, 128, 128]),
+        offset_x: right,
+        offset_y: -down,
+        alpha: shadow
+            .attribute("opacity")
+            .and_then(vml_fraction)
+            .unwrap_or(1.0),
+        glyphs_only: true,
+        ..TextShadow::default()
+    })
+}
+
 /// Parse VML WordArt when v:textpath is present instead of v:textbox.
 pub(super) fn parse_vml_wordart(
     shape: roxmltree::Node,
     textpath: roxmltree::Node,
-    styles: &StylesInfo,
+    default_font: &str,
 ) -> Option<Textbox> {
     let text = textpath.attribute("string")?;
     if text.is_empty() {
@@ -182,11 +241,15 @@ pub(super) fn parse_vml_wordart(
 
     let run = Run {
         text: text.to_string(),
-        font_name: font_prop("font-family")
-            .map_or_else(|| styles.defaults.font_name.clone(), str::to_string),
+        font_name: font_prop("font-family").unwrap_or(default_font).to_string(),
         font_size: font_prop("font-size").and_then(parse_pt).unwrap_or(36.0),
         bold,
+        italic: matches!(font_prop("font-style"), Some("italic" | "oblique")),
+        // `v-text-kern` has no size threshold: any size kerns.
+        kern_threshold: vml_on(font_prop("v-text-kern")).then_some(f32::MIN_POSITIVE),
         color: fill_color,
+        text_outline: vml_text_outline(shape),
+        text_shadow: vml_text_shadow(shape),
         ..Run::default()
     };
 
@@ -199,12 +262,21 @@ pub(super) fn parse_vml_wordart(
     let shape_style = shape.attribute("style").unwrap_or("");
     let bs = parse_vml_box_style(shape_style);
     let (behind_doc, z_index) = super::vml_object::vml_z_order(bs.z_index);
+    // `w10:wrap` moves text whatever the z-index: podenzana's banner is
+    // tight at z-index -1 and Word starts its anchor's line below it.
+    let wrap_type = vml_wrap_type(shape).unwrap_or_default();
+    let [dist_top, dist_bottom, dist_left, dist_right] = vml_wrap_dists(shape_style);
     // `fitshape` stretches the glyphs to the shape box (both ways), which is
     // what the textPlain warp draws; the 1pt `font-size` Word writes is moot.
     // The flag usually sits on the shapetype's textpath (every WordArt preset
     // sets it), so it is on unless the shape's own textpath turns it off.
     // ponytail: fitpath / unfitted WordArt would need the shapetype looked up.
     let fit_shape = !matches!(textpath.attribute("fitshape"), Some("f" | "false" | "0"));
+    // Classic WordArt writes both `fitpath` and `trim`, a watermark neither.
+    // ponytail: the one reference with them (podenzana) has both, so which
+    // of the two tightens the sides is taken from their names.
+    let on = |name| vml_on(textpath.attribute(name));
+    let fit_ink = (on("fitpath"), on("trim"));
 
     Some(Textbox {
         paragraphs: vec![para],
@@ -223,10 +295,20 @@ pub(super) fn parse_vml_wordart(
             VerticalPosition::Offset(bs.margin_top)
         },
         v_relative_from: bs.v_relative,
+        wrap_type,
+        wrap_polygon: wrap_type
+            .wraps_by_polygon()
+            .then(|| vml_wrap_polygon(shape))
+            .flatten(),
+        dist_top,
+        dist_bottom,
+        dist_left,
+        dist_right,
         behind_doc,
         z_index,
         rotation_deg: bs.rotation_deg,
         fit_shape,
+        fit_ink,
         no_text_wrap: true,
         auto_fit: if fit_shape {
             AutoFit::None
@@ -307,6 +389,7 @@ fn w14_color_transparency(node: roxmltree::Node) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::WrapType;
 
     fn shadow(xml: &str) -> TextShadow {
         let doc = format!(
@@ -314,6 +397,82 @@ mod tests {
         );
         let doc = roxmltree::Document::parse(&doc).unwrap();
         parse_text_shadow(doc.root_element(), &ThemeFonts::default()).unwrap()
+    }
+
+    /// podenzana_municipality_report_form's banner with `attrs` on the shape
+    /// and `children` in it.
+    fn banner(attrs: &str, children: &str) -> Textbox {
+        let xml = format!(
+            r##"<w:pict xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w10="urn:schemas-microsoft-com:office:word"><v:shapetype id="_x0000_t136"><v:textpath on="t" fitshape="t"/></v:shapetype><v:shape type="#_x0000_t136" style="position:absolute;margin-left:-7.5pt;margin-top:7.45pt;width:480pt;height:49.8pt;z-index:-1" wrapcoords="439 -327 -34 14400 135 22255 21701 0" fillcolor="gray" {attrs}>{children}<v:textpath style="font-family:&quot;Impact&quot;;font-size:24pt;font-style:italic;v-text-kern:t" trim="t" fitpath="t" string="SEGNALAZIONI"/><w10:wrap type="tight"/></v:shape></w:pict>"##
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let shape = doc.root_element().last_element_child().unwrap();
+        let textpath = find_child(shape, "textpath", super::super::VML_NS).unwrap();
+        parse_vml_wordart(shape, textpath, "Arial").unwrap()
+    }
+
+    #[test]
+    fn vml_wordart_reads_its_wrap_its_fit_and_its_text_style() {
+        let tb = banner("", "");
+        assert_eq!(tb.wrap_type, WrapType::Tight);
+        assert_eq!(tb.wrap_polygon.as_ref().map(Vec::len), Some(4));
+        assert_eq!((tb.dist_top, tb.dist_left), (0.0, 9.0));
+        assert!(tb.behind_doc && tb.fit_shape);
+        assert_eq!(tb.fit_ink, (true, true));
+        let run = &tb.paragraphs[0].runs[0];
+        assert_eq!(run.font_name, "Impact");
+        assert!(run.italic && !run.bold && run.kerns_at(24.0));
+        assert_eq!(run.color, Some([128, 128, 128]));
+    }
+
+    #[test]
+    fn vml_wordart_is_outlined_by_its_shapes_stroke() {
+        let outline = |attrs, children| {
+            let tb = banner(attrs, children);
+            tb.paragraphs[0].runs[0].text_outline.clone()
+        };
+        let black = |width_pt, round_join| {
+            Some(TextOutline {
+                width_pt,
+                color: [0, 0, 0],
+                round_join,
+            })
+        };
+        // Word's PDF: 1.25pt black strokes with round joins.
+        assert_eq!(outline(r#"strokeweight="1.25pt""#, ""), black(1.25, true));
+        assert_eq!(outline("", ""), black(0.75, true));
+        assert_eq!(
+            outline("", r#"<v:stroke joinstyle="miter"/>"#),
+            black(0.75, false)
+        );
+        assert_eq!(
+            outline(r##"strokecolor="#900""##, "").map(|o| o.color),
+            Some([0x99, 0, 0])
+        );
+        // Watermarks are written unstroked.
+        assert_eq!(outline(r#"stroked="f""#, ""), None);
+        assert_eq!(outline("", r#"<v:stroke on="f"/>"#), None);
+    }
+
+    #[test]
+    fn vml_wordart_takes_its_shapes_shadow() {
+        let shadow = |children| {
+            let tb = banner("", children);
+            tb.paragraphs[0].runs[0].text_shadow.clone()
+        };
+        // Word's PDF: each glyph again in 0.6 0 0, 2pt right and 2pt down.
+        let s = shadow(r##"<v:shadow on="t" color="#900"/>"##).unwrap();
+        assert_eq!(s.color, [0x99, 0, 0]);
+        assert_eq!((s.offset_x, s.offset_y), (2.0, -2.0));
+        assert!(s.alpha == 1.0 && s.blur_pt == 0.0 && s.glyphs_only);
+        let s = shadow(r#"<v:shadow on="t" offset="-1pt,3pt" opacity=".5"/>"#).unwrap();
+        assert_eq!(s.color, [128, 128, 128]);
+        assert_eq!((s.offset_x, s.offset_y, s.alpha), (-1.0, -3.0, 0.5));
+        let s = shadow(r#"<v:shadow on="t" offset=",4pt"/>"#).unwrap();
+        assert_eq!((s.offset_x, s.offset_y), (2.0, -4.0));
+        assert_eq!(shadow(r#"<v:shadow color="red"/>"#), None);
+        assert_eq!(shadow(r#"<v:shadow on="t" type="perspective"/>"#), None);
+        assert_eq!(shadow(""), None);
     }
 
     #[test]

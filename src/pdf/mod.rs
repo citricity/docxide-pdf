@@ -340,6 +340,11 @@ impl RenderContext<'_> {
             hang_punct: self.east_asian_lang
                 && self.compat_mode >= 15
                 && matches!(para.alignment, crate::model::Alignment::Justify),
+            hang_latin: para.latin_marks_hang
+                && matches!(
+                    para.alignment,
+                    crate::model::Alignment::Left | crate::model::Alignment::Justify
+                ),
             squeeze_auto_gaps: auto_space
                 && self.compat_mode >= 15
                 && matches!(para.alignment, crate::model::Alignment::Justify),
@@ -771,12 +776,15 @@ fn per_line_footnote_extra(
 /// else its whole advance — above a footnote area, and for an exact-spaced
 /// line, whose box is fixed (Word for Mac probe p27: 25 lines of 25pt on a
 /// 648pt body, the 26th moves on although its 12pt glyphs would end 0.5pt
-/// above the margin).
+/// above the margin). A multiple below single shrinks the line's box, and only
+/// that box must fit (covid_insomnia_mental_health p4: 10pt Times New Roman at
+/// 0.95 lines keeps a last line that ends 0.4pt above the margin, where 11.5pt
+/// of single line would end 0.15pt below it).
 fn line_fit_height(whole_box: bool, own_pitch: Option<f32>, advance: f32, text_h: f32) -> f32 {
     if whole_box {
         advance
     } else {
-        own_pitch.map_or(text_h, |p| p.min(text_h))
+        own_pitch.unwrap_or(advance).min(text_h)
     }
 }
 
@@ -885,7 +893,7 @@ fn first_row_height(table: &crate::model::Table, ctx: &RenderContext, col_w: f32
             table.autofit_overhang(ctx.compat_mode),
         )
     };
-    table_columns::apply_pct_width(table, ctx.fonts, &mut col_widths, col_w, ctx.compat_mode);
+    table_columns::apply_table_width(table, ctx.fonts, &mut col_widths, col_w, ctx.compat_mode);
     table_layout::compute_row_layouts(table, &col_widths, ctx, None)
         .first()
         .map_or(0.0, |r| r.height)
@@ -909,6 +917,25 @@ fn line_count(para: &Paragraph, ctx: &RenderContext, col_w: f32) -> usize {
         ctx.cjk(para.auto_space_de || para.auto_space_dn, para),
     )
     .len()
+}
+
+/// How far page number `sheet`'s text, headers and footers sit from where the
+/// section's margins put them. With different odd and even headers Word binds
+/// the pages back to back: the gutter is on the left of odd pages and on the
+/// right of even ones, so an even page starts at the bare left margin. The
+/// margins are not swapped (council_europe_ministers_deputies_cm: left 1077,
+/// right 1162, gutter 113 twips; odd pages start at 59.5pt, even ones at
+/// 53.8), and without `w:evenAndOddHeaders` the same document keeps 59.5 on
+/// every page (online probe 2026-12-28).
+// ponytail: the page is moved as drawn, so a float anchored to the page edge
+// and a gradient's pattern space move with it; give layout per-page margins
+// when a fixture shows one beside a flipped gutter.
+fn gutter_shift(even_and_odd_headers: bool, sheet: usize, even_shift: f32) -> f32 {
+    if even_and_odd_headers && sheet % 2 == 0 {
+        even_shift
+    } else {
+        0.0
+    }
 }
 
 /// Markup view: the change bars of one page. Word draws them in the left
@@ -1922,12 +1949,18 @@ fn render_pass(
             let total = trial.pb.col_heights + trial.pb.column_top_y
                 - (trial.pb.slot_top - trial.prev_space_after)
                 + trial.pb.top_suppressed;
-            (trial.pb.page_count() - base, total, trial.frame_overflow)
+            let part = trial.pb.region_parts.get(flushes).copied();
+            (
+                trial.pb.page_count() - base,
+                total,
+                trial.frame_overflow,
+                part.unwrap_or_else(|| trial.pb.region_part()),
+            )
         };
         let natural = balance.then(|| trial_at(&state, 0, state.effective_margin_bottom));
         // ponytail: every trial lays the whole region out again, so a long
         // region costs a few full layouts; start trials at its last page if slow.
-        let balanced_h = if let Some((flushes, total, _)) = natural {
+        let balanced_h = if let Some((flushes, total, ..)) = natural {
             let (floor_page, page_bottom, top) = if flushes == 0 {
                 (0, state.effective_margin_bottom, state.pb.column_top_y)
             } else {
@@ -1960,11 +1993,21 @@ fn render_pass(
             let step = step.max(1.0);
             let mut h = total / col_count as f32;
             while h < top - page_bottom {
-                let (pages, _, overflow) = trial_at(&state, flushes, top - h + lead + 0.01);
+                let (pages, _, overflow, (laid, lines)) =
+                    trial_at(&state, flushes, top - h + lead + 0.01);
                 if pages == flushes && !overflow {
                     break;
                 }
-                h += step;
+                // Before Word 2013 it adds the mean height, spacing included,
+                // of the lines the failed trial laid out (87 regions in compat
+                // 12: 3pt before and after the only line laid add 17.5pt, a
+                // 23pt and an 11.5pt line 17.25pt). In mode 15 the first
+                // line's height alone fits.
+                h += if ctx.compat_mode < 15 && lines > 0 {
+                    (laid / lines as f32).max(1.0)
+                } else {
+                    step
+                };
             }
             let lo = if h < top - page_bottom {
                 top - h + lead + 0.01
@@ -2081,17 +2124,20 @@ fn render_pass(
         if col_count > 1 {
             // What follows a column region starts below its deepest column,
             // the last one's final space after included; in a balanced region
-            // that space reaches no lower than the balancing height (Word
-            // probes: one paragraph over three columns ends 3pt above its
-            // space after; a lone two-line tail keeps all of it).
+            // before Word 2013 that space reaches no lower than the balancing
+            // height (Word probes: one paragraph over three columns ends 3pt
+            // above its space after; a lone two-line tail keeps all of it; in
+            // mode 15 40pt after count in full).
             let mut last = state.pb.slot_top - state.prev_space_after;
-            if let Some(h) = balanced_h {
-                last = last.max(state.pb.column_top_y - h).min(state.pb.slot_top);
+            if let Some(h) = balanced_h.filter(|_| ctx.compat_mode < 15) {
+                last = last.max((state.pb.column_top_y - h).min(state.pb.last_line_bottom));
             }
             let bottom = state.pb.col_bottom.min(last);
             state.pb.push_col_seps(bottom);
-            state.pb.slot_top = bottom;
-            state.prev_space_after = 0.0;
+            // The section break's own space after still absorbs the next space
+            // before (Word probes, compat 12 and 15: 6pt after and 12pt before
+            // leave 6pt, 12pt after and 6pt before none).
+            state.pb.slot_top = bottom + state.prev_space_after;
         }
         state.pb.region_sep_xs.clear();
     }
@@ -2476,6 +2522,14 @@ fn render_pass(
         })
         .collect();
 
+    let gutter_shifts: Vec<f32> = (0..total_pages)
+        .map(|page_idx| {
+            let (_, _, content_si) = state.pb.page_section_indices[page_idx];
+            let shift = doc.sections[content_si].properties.gutter_even_shift;
+            gutter_shift(doc.even_and_odd_headers, ctx.sheet(page_idx), shift)
+        })
+        .collect();
+
     bookmarks::store(bookmark_fragments, &valign_offsets);
     ctx.shape_rasters
         .take()
@@ -2486,6 +2540,7 @@ fn render_pass(
         catalog_id,
         pages_id,
         &valign_offsets,
+        &gutter_shifts,
         state.pb.all_contents,
         state.pb.all_deferred_shapes,
         state.pb.all_behind_shapes,
@@ -2554,6 +2609,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_gutter_changes_sides_on_even_pages_of_a_duplex_document() {
+        assert_eq!(gutter_shift(true, 2, -5.65), -5.65);
+        assert_eq!(gutter_shift(true, 3, -5.65), 0.0);
+        // Without different odd and even headers every page binds on the left.
+        assert_eq!(gutter_shift(false, 2, -5.65), 0.0);
+    }
+
+    #[test]
     fn a_picture_line_must_fit_whole() {
         let mut picture = layout::WordChunk::blank("F1".to_string(), 9.0, 0.0, 235.5);
         picture.inline_image_name = Some("Im1".to_string());
@@ -2600,6 +2663,8 @@ mod tests {
         assert_eq!(line_fit_height(false, None, 25.0, 13.8), 13.8);
         assert_eq!(line_fit_height(true, Some(25.0), 25.0, 13.8), 25.0);
         assert_eq!(line_fit_height(true, None, 25.0, 13.8), 25.0);
+        // At 0.95 lines the box is shorter than a single line of the text.
+        assert_eq!(line_fit_height(false, None, 10.92, 11.5), 10.92);
         // A pitch shorter than the text (an own-run line) is the line's size.
         assert_eq!(line_fit_height(false, Some(9.0), 25.0, 13.8), 9.0);
     }
@@ -2620,14 +2685,18 @@ mod tests {
                 r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{lines}<w:p>{}<w:r><w:br w:type="page"/></w:r></w:p><w:p><w:r><w:t>After</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#,
                 exact(break_twips)
             );
-            let mut doc = crate::docx::parse_document_xml(&xml);
-            render_pass(&mut doc, None, &[], None, &ConvertOptions::default(), None)
-                .unwrap()
-                .1
-                .total
+            page_count(&xml)
         };
         assert_eq!(pages(500), 3); // p29a
         assert_eq!(pages(300), 2); // p29c
+    }
+
+    fn page_count(xml: &str) -> usize {
+        let mut doc = crate::docx::parse_document_xml(xml);
+        render_pass(&mut doc, None, &[], None, &ConvertOptions::default(), None)
+            .unwrap()
+            .1
+            .total
     }
 
     #[test]
@@ -2641,12 +2710,82 @@ mod tests {
         let xml = format!(
             r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{lines}<w:p>{exact}<w:r><w:br w:type="page"/></w:r><w:r><w:t>After</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>"#
         );
-        let mut doc = crate::docx::parse_document_xml(&xml);
-        let pages = render_pass(&mut doc, None, &[], None, &ConvertOptions::default(), None)
-            .unwrap()
-            .1
-            .total;
+        let pages = page_count(&xml);
         assert_eq!(pages, 2);
+    }
+
+    #[test]
+    fn a_balanced_region_ends_where_word_ends_it() {
+        // One-paragraph lines of 11.5pt over two columns, from the online
+        // probes in compat 12 and 15; a block is six lines kept together with
+        // 40pt after.
+        let para = |lines: usize, before: u32, after: u32, extra: &str| {
+            let text = vec!["<w:t>x</w:t>"; lines].join("<w:br/>");
+            format!(
+                r#"<w:p><w:pPr><w:keepLines/><w:widowControl w:val="0"/><w:spacing w:before="{before}" w:after="{after}" w:line="230" w:lineRule="exact"/>{extra}</w:pPr><w:r>{text}</w:r></w:p>"#
+            )
+        };
+        let sect = |cols: u32| {
+            format!(
+                r#"<w:sectPr><w:type w:val="continuous"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/><w:cols w:num="{cols}" w:space="360"/></w:sectPr>"#
+            )
+        };
+        let mark = |p: String, id: u32, name: &str| {
+            p.replace(
+                "</w:pPr>",
+                &format!(
+                    r#"</w:pPr><w:bookmarkStart w:id="{id}" w:name="{name}"/><w:bookmarkEnd w:id="{id}"/>"#
+                ),
+            )
+        };
+        // How far below the region's top the next section's text starts.
+        let end = |compat: u32, region: &str, break_after: u32, next_before: u32| {
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{}{region}{}{}<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGEREF next</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>0</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>{}</w:body></w:document>"#,
+                mark(para(1, 0, 0, &sect(1)), 1, "label"),
+                para(0, 0, break_after, &sect(2)).replace("<w:r></w:r>", ""),
+                mark(para(1, next_before, 0, ""), 2, "next"),
+                sect(1),
+            );
+            let mut doc = crate::docx::parse_document_xml(&xml);
+            doc.compat_mode = compat;
+            // Nothing planned: the reference differs, so the pass returns the
+            // positions it measured.
+            let planned = BookmarkPages::default();
+            let positions = render_pass(
+                &mut doc,
+                None,
+                &[],
+                Some(&planned),
+                &ConvertOptions::default(),
+                None,
+            )
+            .unwrap()
+            .3
+            .unwrap()
+            .0;
+            positions["label"].1 - 11.5 - positions["next"].1
+        };
+        let block = para(6, 0, 800, "");
+        let singles = para(1, 0, 0, "").repeat(9);
+        for (compat, region, break_after, next_before, want) in [
+            // The step: the mean height of the lines that did fit.
+            (12, para(1, 0, 0, "") + &block, 0, 0, 71.75),
+            (12, para(1, 60, 0, "") + &block, 0, 0, 76.25),
+            (12, para(1, 0, 120, "") + &block, 0, 0, 80.75),
+            (15, para(1, 0, 120, "") + &block, 0, 0, 109.0),
+            // The gap: the break's space after absorbs the next space before.
+            (12, singles.clone(), 0, 120, 63.5),
+            (12, singles.clone(), 120, 240, 63.5),
+            (12, singles.clone(), 240, 120, 57.5),
+            (15, singles, 240, 120, 57.5),
+        ] {
+            let got = end(compat, &region, break_after, next_before);
+            assert!(
+                (got - want).abs() < 0.05,
+                "compat {compat}, break after {break_after}, next before {next_before}: {got}, not {want}"
+            );
+        }
     }
 
     #[test]
@@ -2661,6 +2800,41 @@ mod tests {
         // separator; 7 produced no chunk and is charged to the last line.
         assert_eq!(per_line, vec![0.0, 62.0, 0.0, 130.0]);
         assert_eq!(total, 192.0);
+    }
+
+    #[test]
+    fn lines_below_single_spacing_fit_by_their_shrunk_box() {
+        // 10pt Times New Roman, an 11.5pt single line, in a 22pt room.
+        let lines = [TextLine::default(), TextLine::default()];
+        let fit = |pitch: f32| {
+            lines_that_fit(&lines, &[0.0; 2], 22.0, false, pitch, 11.5, (8.9, 2.2))
+        };
+        assert_eq!(fit(11.5 * 0.95), 2);
+        assert_eq!(fit(11.5), 1);
+        assert_eq!(fit(11.5 * 1.08), 1);
+    }
+
+    #[test]
+    fn a_kept_paragraph_needs_only_its_successors_shrunk_line() {
+        let pages = |kept_line: u32| {
+            let para = |spacing: &str, keep: &str, text: &str| {
+                format!(
+                    r#"<w:p><w:pPr>{keep}<w:widowControl w:val="0"/><w:spacing w:before="0" w:after="0" {spacing}/></w:pPr><w:r><w:rPr><w:sz w:val="28"/></w:rPr><w:t>{text}</w:t></w:r></w:p>"#
+                )
+            };
+            // An 80pt filler leaves 20pt of a 100pt body: two 14pt lines
+            // halved fit, one halved and one single do not.
+            let filler = para(r#"w:line="1600" w:lineRule="exact""#, "", "Filler");
+            let auto = format!(r#"w:line="{kept_line}" w:lineRule="auto""#);
+            let kept = para(&auto, "<w:keepNext/>", "Kept");
+            let next = para(&auto, "", "Next");
+            let xml = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{filler}{kept}{next}<w:sectPr><w:pgSz w:w="7200" w:h="4000"/><w:pgMar w:top="1000" w:right="720" w:bottom="1000" w:left="720"/></w:sectPr></w:body></w:document>"#
+            );
+            page_count(&xml)
+        };
+        assert_eq!(pages(120), 1);
+        assert_eq!(pages(240), 2);
     }
 
     #[test]

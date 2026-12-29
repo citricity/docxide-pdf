@@ -2,8 +2,8 @@ use std::io::{Read, Seek};
 
 use crate::model::{
     Alignment, Block, CellBorder, CellBorders, CellMargins, CellVAlign, FitText, HatchPattern,
-    HorizontalPosition, LineSpacing, Paragraph, Run, Table, TableAlignment, TableCell,
-    TablePosition, TableRow, TextDirection, UNSTYLED_SIDE_MARGIN, VMerge,
+    HorizontalPosition, Paragraph, Run, Table, TableAlignment, TableCell, TablePosition, TableRow,
+    TextDirection, UNSTYLED_SIDE_MARGIN, VMerge,
 };
 
 use super::numbering::{ListCounters, parse_list_info};
@@ -245,6 +245,12 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
         })
         .filter(|p| *p > 0.0);
 
+    let width_pts = tbl_pr
+        .and_then(|pr| wml(pr, "tblW"))
+        .filter(|n| n.attribute((WML_NS, "type")) == Some("dxa"))
+        .and_then(|n| twips_attr(n, "w"))
+        .filter(|w| *w > 0.0);
+
     let tbl_style = tbl_pr
         .and_then(|pr| wml_attr(pr, "tblStyle"))
         .and_then(|id| ctx.styles.table_styles.get(id));
@@ -365,11 +371,6 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
     });
 
     let tbl_style_borders = tbl_style.and_then(|s| s.base_borders.as_ref());
-    // A bordered table style without paragraph spacing sets its cells single
-    // with no space only over Word's built-in defaults; a document's own
-    // pPrDefault reaches the cells (a resume's 1.2-line docDefaults step its
-    // cell lines 14.64pt in Word).
-    let has_tbl_style = tbl_style_borders.is_some() && ctx.styles.defaults.builtin_para_defaults;
 
     let inline_tbl_borders = tbl_pr
         .and_then(|pr| wml(pr, "tblBorders"))
@@ -429,12 +430,13 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
         .flatten()
         .map(|tc| wml(*tc, "tcPr").and_then(|pr| wml(pr, "tcW")))
         .collect();
-    let cells_unsized = cell_widths.iter().all(|w| {
+    let unsized_cell = |w: Option<roxmltree::Node>| {
         w.is_none_or(|w| {
             matches!(w.attribute((WML_NS, "type")), Some("auto" | "nil"))
                 || twips_attr(w, "w").is_none_or(|v| v == 0.0)
         })
-    });
+    };
+    let cells_unsized = cell_widths.iter().all(|w| unsized_cell(*w));
     let cells_twip_sized = cell_widths.iter().all(|w| {
         w.is_some_and(|w| {
             matches!(
@@ -465,23 +467,6 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                 col_widths = row_widths;
             }
         }
-    }
-
-    // A fixed layout whose cells name no width is as wide as `tblW` says, the
-    // grid giving only the proportions (issue #206 probes, Word online: 8504
-    // twips over grids of 7919 and 12000, 10000 past the page's text area).
-    // Percentages: `table_columns::apply_pct_width`.
-    let grid_w: f32 = col_widths.iter().sum();
-    if fixed_layout
-        && cells_unsized
-        && grid_w > 0.0
-        && let Some(w) = tbl_pr
-            .and_then(|pr| wml(pr, "tblW"))
-            .filter(|n| n.attribute((WML_NS, "type")) == Some("dxa"))
-            .and_then(|n| twips_attr(n, "w"))
-            .filter(|w| *w > 0.0)
-    {
-        col_widths.iter_mut().for_each(|c| *c *= w / grid_w);
     }
 
     let num_rows = tbl_rows.len();
@@ -847,9 +832,7 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                     );
                     let (space_before_auto, space_after_auto) =
                         super::autospacing(ppr, para_style, &ctx.styles.defaults);
-                    let line_spacing = ls
-                        .or(style_line_spacing)
-                        .or_else(|| has_tbl_style.then_some(LineSpacing::Auto(1.0)));
+                    let line_spacing = ls.or(style_line_spacing);
                     let num_pr = ppr.and_then(|ppr| wml(ppr, "numPr"));
                     let style_num = para_style.and_then(|s| s.num_id.as_deref());
                     let style_ilvl = para_style.and_then(|s| s.num_ilvl);
@@ -910,19 +893,18 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                     let num_tab_stop = super::paragraph::num_tab_stop(ppr, numbering.tab_stop);
                     let (auto_space_de, auto_space_dn) =
                         super::paragraph::auto_space(ppr, para_style);
-                    let space_before =
-                        sp_before
-                            .or(style_space_before)
-                            .unwrap_or(if has_tbl_style {
-                                0.0
-                            } else {
-                                ctx.styles.defaults.space_before
-                            });
-                    let space_after = sp_after.or(style_space_after).unwrap_or(if has_tbl_style {
-                        0.0
-                    } else {
-                        ctx.styles.defaults.space_after
-                    });
+                    // Whatever the table style: Word's built-in defaults for
+                    // a document without pPrDefault reach the cells of a
+                    // bordered Table Grid too (wencheng_innovation_enclave_
+                    // rules: 12pt FangSong cell lines step 18.0 = 15.56 ×
+                    // 278/240, and rows of one, three and four lines are
+                    // 26.0, 62.0 and 80.0pt inside, 18n + 8).
+                    let space_before = sp_before
+                        .or(style_space_before)
+                        .unwrap_or(ctx.styles.defaults.space_before);
+                    let space_after = sp_after
+                        .or(style_space_after)
+                        .unwrap_or(ctx.styles.defaults.space_after);
                     // The end-of-cell mark uses the document's default
                     // paragraph style. Contextual after-spacing collapses only
                     // when the last paragraph has that same style.
@@ -985,6 +967,11 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                         // does (chinese_costume's "5-10 分钟").
                         auto_space_de,
                         auto_space_dn,
+                        latin_marks_hang: super::paragraph::latin_marks_hang(
+                            ppr,
+                            para_style,
+                            &ctx.styles.defaults,
+                        ),
                         floating_images: parsed.floating_images,
                         textboxes: parsed.textboxes,
                         connectors: parsed.connectors,
@@ -1023,6 +1010,8 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
             cells.push(TableCell {
                 width: cell_width,
                 width_pct: cell_width_pct,
+                no_width: unsized_cell(tc_w),
+                no_wrap: tc_pr.and_then(|pr| wml_bool(pr, "noWrap")).unwrap_or(false),
                 content: cell_blocks,
                 borders,
                 shading,
@@ -1077,6 +1066,8 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
         fixed_layout,
         auto_width,
         width_pct,
+        width_pts,
+        cell_spacing: table_spacing,
         grid_inferred,
         cells_unsized,
         cells_twip_sized,
@@ -1201,6 +1192,37 @@ mod tests {
         assert_eq!(stops(&format!("<w:bidi/>{hanging}"), ""), [49.0]);
         assert!(stops(r#"<w:ind w:left="980"/>"#, "").is_empty());
         assert!(stops(hanging, "<w:doNotUseIndentAsNumberingTabStop/>").is_empty());
+    }
+
+    #[test]
+    fn cells_of_a_bordered_table_style_keep_the_built_in_paragraph_defaults() {
+        // No pPrDefault: 8pt after and 278 auto lines, in the cells as in the body.
+        let styles = format!(
+            r#"<w:styles xmlns:w="{WML_NS}"><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="table" w:styleId="G"><w:name w:val="Table Grid"/><w:tblPr><w:tblBorders><w:top w:val="single" w:sz="4"/><w:insideH w:val="single" w:sz="4"/></w:tblBorders></w:tblPr></w:style></w:styles>"#
+        );
+        let doc = crate::docx::parse_parts(&[
+            (
+                "word/document.xml",
+                &format!(
+                    r#"<w:document xmlns:w="{WML_NS}"><w:body><w:tbl><w:tblPr><w:tblStyle w:val="G"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>x</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>"#
+                ),
+            ),
+            ("word/styles.xml", &styles),
+        ]);
+        let Block::Table(t) = &doc.sections[0].blocks[0] else {
+            panic!("expected a table");
+        };
+        let Block::Paragraph(p) = &t.rows[0].cells[0].content[0] else {
+            panic!("expected a paragraph");
+        };
+        assert_eq!(p.space_after, 8.0);
+        assert_eq!(p.space_before, 0.0);
+        // None: the document's line spacing.
+        assert!(p.line_spacing.is_none());
+        assert!(matches!(
+            doc.line_spacing,
+            crate::model::LineSpacing::Auto(f) if f == 278.0 / 240.0
+        ));
     }
 
     /// open_european_social_science_journal: a table style with
