@@ -6,6 +6,7 @@ use ttf_parser::Face;
 use ttf_parser::gpos::{MarkToBaseAdjustment, PairAdjustment, PositioningSubtable};
 
 use super::encoding::winansi_to_char;
+use super::office_metrics::OfficeFace;
 use super::{CodeGlyph, FontContext, FontMetrics, FontRefs};
 use crate::fast_hash::{FastMap, FastSet};
 
@@ -16,6 +17,8 @@ pub(super) fn embed_truetype(
     font_data: &[u8],
     face_index: u32,
     win_box: bool,
+    // The missing Office face these glyphs stand in for: they take its widths.
+    stands_for: Option<&'static OfficeFace>,
     ctx: &FontContext,
     alloc: &mut impl FnMut() -> Ref,
 ) -> Option<FontMetrics> {
@@ -45,11 +48,16 @@ pub(super) fn embed_truetype(
             .unwrap_or(0.0)
     };
 
+    let width_1000 = |ch: char, gid: ttf_parser::GlyphId| -> f32 {
+        stands_for
+            .and_then(|office| office.width_1000(ch))
+            .unwrap_or_else(|| advance_1000(gid))
+    };
+
     let widths_1000 = (32u8..=255u8)
         .map(|byte| {
-            face.glyph_index(winansi_to_char(byte))
-                .map(&advance_1000)
-                .unwrap_or(0.0)
+            let ch = winansi_to_char(byte);
+            face.glyph_index(ch).map_or(0.0, |gid| width_1000(ch, gid))
         })
         .collect();
 
@@ -76,7 +84,7 @@ pub(super) fn embed_truetype(
             let (ch, gid) = ($ch, $gid);
             char_to_gid.insert(ch, remapper.remap(gid.0));
             char_glyph.insert(ch, gid.0);
-            char_widths_1000.insert(ch, advance_1000(gid));
+            char_widths_1000.insert(ch, width_1000(ch, gid));
             if let Some(r) = face.glyph_bounding_box(gid) {
                 char_ink_1000.insert(ch, (to_1000(r.y_max as f32), to_1000(-r.y_min as f32)));
             }
@@ -99,10 +107,16 @@ pub(super) fn embed_truetype(
             && let (Some(space), Some(dash)) = (face.glyph_index(' '), face.glyph_index(dash))
         {
             register!(ch, space);
-            space_advances_1000.insert(ch, advance_1000(dash));
+            let em = if ch == '\u{2002}' {
+                '\u{2013}'
+            } else {
+                '\u{2014}'
+            };
+            space_advances_1000.insert(ch, width_1000(em, dash));
             continue;
         }
-        match resolve_glyph(&face, ch) {
+        let drawn = stands_for.and_then(|f| f.symbol(ch)).unwrap_or(ch);
+        match resolve_glyph(&face, drawn) {
             Some(gid) => register!(ch, gid),
             None => {
                 lacking.insert(ch);
@@ -299,7 +313,12 @@ pub(super) fn embed_truetype(
         })
         .collect();
 
-    let kern_pairs = kern_pairs(&face, &char_gids, &to_1000, ctx.shaped);
+    let kern_pairs = if stands_for.is_some() {
+        // Its pairs are made for its own widths.
+        FastMap::default()
+    } else {
+        kern_pairs(&face, &char_gids, &to_1000, ctx.shaped)
+    };
     let mark_anchors = extract_mark_anchors(&face, char_to_gid.keys().copied(), &to_1000);
 
     if !kern_pairs.is_empty() {
@@ -310,10 +329,18 @@ pub(super) fn embed_truetype(
         );
     }
 
-    let subset_data = subsetter::subset(font_data, face_index, &remapper).unwrap_or_else(|e| {
+    let mut subset_data = subsetter::subset(font_data, face_index, &remapper).unwrap_or_else(|e| {
         log::warn!("Font subsetting failed for {font_name}: {e} — embedding full font");
         font_data.to_vec()
     });
+
+    if stands_for.is_some() {
+        let unit_widths = char_glyph.iter().filter_map(|(ch, &gid)| {
+            let width = char_widths_1000[ch] * units / 1000.0;
+            Some((remapper.get(gid)?, width.round() as u16))
+        });
+        set_advances(&mut subset_data, unit_widths);
+    }
 
     let data_len = i32::try_from(subset_data.len()).ok()?;
     let compressed = crate::compression::zlib(&subset_data, 6);
@@ -417,7 +444,9 @@ pub(super) fn embed_truetype(
         if ligature_glyph(ch).is_some() {
             continue;
         }
-        let uni = pua_unicode(symbol_code(ch)).unwrap_or(ch);
+        let uni = pua_unicode(symbol_code(ch))
+            .or_else(|| stands_for?.symbol(ch))
+            .unwrap_or(ch);
         cid_unicode
             .entry(new_gid)
             .and_modify(|c| *c = (*c).min(uni))
@@ -1078,6 +1107,93 @@ fn is_east_asian_font(face: &Face) -> bool {
         .any(|&c| face.glyph_index(c).is_some())
 }
 
+/// Writes advance widths into a TrueType program's `hmtx`: the PDF's `/W` and
+/// the program it embeds have to agree (PDF/UA 7.21.5). A program without the
+/// table (a bare CFF subset) is left alone.
+///
+/// The table may leave out the advances of the last glyphs where they are all
+/// alike, as the subsetter does, so a new one that has them all is appended.
+fn set_advances(font: &mut Vec<u8>, widths: impl Iterator<Item = (u16, u16)>) {
+    let be16 = |font: &[u8], at: usize| {
+        let bytes = font.get(at..at + 2)?;
+        Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+    };
+    let be32 = |font: &[u8], at: usize| {
+        let bytes = font.get(at..at + 4)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?) as usize)
+    };
+    // The directory entry of a table (tag, checksum, offset, length).
+    let entry = |font: &[u8], tag: &[u8]| {
+        (0..usize::from(be16(font, 4)?))
+            .map(|i| 12 + 16 * i)
+            .find(|&at| font.get(at..at + 4) == Some(tag))
+    };
+    let read = |font: &[u8]| {
+        let hhea_entry = entry(font, b"hhea")?;
+        let hmtx_entry = entry(font, b"hmtx")?;
+        let hhea = be32(font, hhea_entry + 8)?;
+        let hmtx = be32(font, hmtx_entry + 8)?;
+        let glyphs = usize::from(be16(font, be32(font, entry(font, b"maxp")? + 8)? + 4)?);
+        let long = usize::from(be16(font, hhea + 34)?);
+        // (advance, left side bearing) of each glyph.
+        let metrics = (0..glyphs)
+            .map(|gid| {
+                let advance = be16(font, hmtx + 4 * gid.min(long.checked_sub(1)?))?;
+                let bearing = if gid < long {
+                    4 * gid + 2
+                } else {
+                    4 * long + 2 * (gid - long)
+                };
+                Some((advance, be16(font, hmtx + bearing)?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((hhea_entry, hhea, hmtx_entry, metrics))
+    };
+    let Some((hhea_entry, hhea, hmtx_entry, mut metrics)) = read(font) else {
+        return;
+    };
+    for (gid, width) in widths {
+        if let Some(metric) = metrics.get_mut(usize::from(gid)) {
+            metric.0 = width;
+        }
+    }
+    font.resize(font.len().next_multiple_of(4), 0);
+    let hmtx = font.len();
+    for (advance, bearing) in &metrics {
+        font.extend(advance.to_be_bytes());
+        font.extend(bearing.to_be_bytes());
+    }
+    let length = font.len() - hmtx;
+    font[hhea + 34..hhea + 36].copy_from_slice(&(metrics.len() as u16).to_be_bytes());
+    font[hmtx_entry + 8..hmtx_entry + 12].copy_from_slice(&(hmtx as u32).to_be_bytes());
+    font[hmtx_entry + 12..hmtx_entry + 16].copy_from_slice(&(length as u32).to_be_bytes());
+    for (entry, at, length) in [(hhea_entry, hhea, 36), (hmtx_entry, hmtx, length)] {
+        let checksum = font[at..at + length].chunks(4).fold(0u32, |sum, word| {
+            let mut bytes = [0; 4];
+            bytes[..word.len()].copy_from_slice(word);
+            sum.wrapping_add(u32::from_be_bytes(bytes))
+        });
+        font[entry + 4..entry + 8].copy_from_slice(&checksum.to_be_bytes());
+    }
+}
+
+/// An East Asian face's line height and ascent (`compute_line_metrics`) per em.
+fn east_asian_box((ascender, descender): (i16, i16), units: f32) -> (f32, f32) {
+    let desc = -(descender as f32) / units;
+    let box_units = i32::from(ascender) - i32::from(descender);
+    let box_h = box_units as f32 / units;
+    // Word adds the 0.3 box of leading as two halves in whole font units:
+    // 256-unit MS Gothic, SimSun and MS Mincho step 332/256 em, not 1.3;
+    // Yu Gothic and Malgun Gothic land within a hundredth of a point
+    // (online probe eaprobe 2026-12-05: 30-line paragraphs at 10.5-12pt).
+    let half_leading = (box_units as f32 * 0.15).round() as i32;
+    let line_h = (box_units + 2 * half_leading) as f32 / units;
+    // The extra leading is split evenly above and below the glyphs:
+    // online exports put SimSun/YaHei baselines (10.5-36pt) 0.15/0.19
+    // em above where all-leading-above would (local Mac Word's way).
+    (line_h, line_h - desc - (line_h - box_h) / 2.0)
+}
+
 /// Word lays out an East Asian font 1.3× taller than its glyph box, the hhea
 /// ascent + descent (no lineGap), the extra leading split evenly above and
 /// below the glyphs. Yu Gothic, whose hhea box is smaller than its win box,
@@ -1088,21 +1204,8 @@ fn is_east_asian_font(face: &Face) -> bool {
 fn compute_line_metrics(face: &Face, units: f32, win_box: bool) -> LineMetrics {
     let (plain_line_h_ratio, plain_ascender_ratio) = plain_line_metrics(face, units, win_box);
     let hhea = face.tables().hhea;
-    let east_asian = (face.tables().os2.is_some() && is_east_asian_font(face)).then(|| {
-        let desc = -(hhea.descender as f32) / units;
-        let box_units = i32::from(hhea.ascender) - i32::from(hhea.descender);
-        let box_h = box_units as f32 / units;
-        // Word adds the 0.3 box of leading as two halves in whole font units:
-        // 256-unit MS Gothic, SimSun and MS Mincho step 332/256 em, not 1.3;
-        // Yu Gothic and Malgun Gothic land within a hundredth of a point
-        // (online probe eaprobe 2026-12-05: 30-line paragraphs at 10.5-12pt).
-        let half_leading = (box_units as f32 * 0.15).round() as i32;
-        let line_h = (box_units + 2 * half_leading) as f32 / units;
-        // The extra leading is split evenly above and below the glyphs:
-        // online exports put SimSun/YaHei baselines (10.5-36pt) 0.15/0.19
-        // em above where all-leading-above would (local Mac Word's way).
-        (line_h, line_h - desc - (line_h - box_h) / 2.0)
-    });
+    let east_asian = (face.tables().os2.is_some() && is_east_asian_font(face))
+        .then(|| east_asian_box((hhea.ascender, hhea.descender), units));
     // Word centres a grid-snapped line's glyph box (ascent + descent) in its
     // cell. A Latin font keeps its line gap above the ascent, as in its normal
     // lines; an East Asian font has none (its 1.3× leading is dropped too).
@@ -1212,6 +1315,87 @@ fn hhea_or_win_box(
     }
 }
 
+impl OfficeFace {
+    /// The face of a family in a style, and whether its widths are that
+    /// style's. Word slants or emboldens a face without the style, at the same
+    /// widths; the exception is a bold that exists but has no numbers here.
+    pub(super) fn find(name: &str, bold: bool, italic: bool) -> Option<(&'static Self, bool)> {
+        let of = |bold, italic| {
+            super::office_metrics::FACES.iter().find(|f| {
+                (f.bold, f.italic) == (bold, italic) && f.family.eq_ignore_ascii_case(name.trim())
+            })
+        };
+        let face = of(bold, italic)
+            .or_else(|| of(bold, false))
+            .or_else(|| of(false, italic))
+            .or_else(|| of(false, false))?;
+        let unlisted = bold && !face.bold && face.family == "Aptos";
+        Some((face, !unlisted))
+    }
+
+    fn width_1000(&self, ch: char) -> Option<f32> {
+        let i = if self.symbols.is_empty() {
+            super::office_metrics::CHARS.binary_search(&ch).ok()?
+        } else {
+            symbol_code(ch).checked_sub(0xF020)? as usize
+        };
+        let width = *self.widths.get(i)?;
+        (width > 0).then(|| f32::from(width) * 1000.0 / f32::from(self.units))
+    }
+
+    /// What a text font calls the character a symbol font (Wingdings, Symbol)
+    /// draws for `ch`, itself or in the private use area.
+    pub(super) fn symbol(&self, ch: char) -> Option<char> {
+        let i = symbol_code(ch).checked_sub(0xF020)?;
+        let &drawn = self.symbols.get(i as usize)?;
+        (drawn != ' ').then_some(drawn)
+    }
+
+    /// Lays `entry`'s lines out as this face's (`compute_line_metrics`).
+    pub(super) fn set_line_box(&self, entry: &mut super::FontEntry, win_box: bool) {
+        let units = f32::from(self.units);
+        let (asc, desc, gap) = if self.use_typo {
+            self.typo
+        } else if win_box {
+            // `external_leading`
+            let hhea = self.hhea.0 - self.hhea.1 + self.hhea.2;
+            (
+                self.win.0,
+                self.win.1,
+                (hhea - (self.win.0 - self.win.1)).max(0),
+            )
+        } else {
+            // Read from the build Word uses, so never a rewritten one
+            // (`latin_box`): Century Gothic 10pt steps 12.26pt, by hhea,
+            // but Book Antiqua, whose win box is the taller one, 1.243 em.
+            let (asc, desc, gap) = self.hhea;
+            if !self.east_asian && self.win.0 - self.win.1 > asc - desc + gap {
+                (self.win.0, self.win.1, 0)
+            } else {
+                self.hhea
+            }
+        };
+        let (line_h, ascent) = line_ratios((asc, desc, gap), units);
+        entry.set_line_box(ascent, line_h);
+        let leading = if self.use_typo || self.east_asian {
+            0.0
+        } else {
+            f32::from(gap) / units
+        };
+        if self.east_asian {
+            let (line_h, ascent) = east_asian_box((asc, desc), units);
+            entry.line_h_ratio = Some(line_h);
+            entry.ascender_ratio = Some(ascent);
+        }
+        entry.leading_ratio = Some(leading);
+        entry.drop_slack_ratio = Some(leading + 1.0 / units);
+        entry.grid_line_ratio = entry.line_h_ratio;
+        entry.grid_baseline_shift = Some(f32::from(asc + desc) / 2.0 / units + leading);
+        entry.east_asian = self.east_asian;
+        entry.avg_char_width = Some((self.units, self.average));
+    }
+}
+
 /// A line's height and its baseline's depth under the line top, per em, of a
 /// box of ascent, descent (negative) and leading. Word counts the leading in
 /// both, above the ascent, also for a face that asks for its sTypo metrics:
@@ -1252,6 +1436,67 @@ mod tests {
     const HYPHEN_UNICODE: &[u8] = include_bytes!("testdata/nb-hyphen-unicode.ttf");
     const HYPHEN_NATIVE: &[u8] = include_bytes!("testdata/nb-hyphen-native.ttf");
     const HYPHEN_NONE: &[u8] = include_bytes!("testdata/nb-hyphen-none.ttf");
+
+    #[test]
+    fn symbol_fonts_name_the_characters_they_draw() {
+        let of = |family, ch| {
+            let (face, _) = OfficeFace::find(family, false, false).unwrap();
+            (face.symbol(ch), face.width_1000(ch).map(f32::round))
+        };
+        assert_eq!(of("Symbol", '\u{F0B7}'), (Some('•'), Some(460.0)));
+        assert_eq!(of("Symbol", '·'), of("Symbol", '\u{F0B7}'));
+        assert_eq!(of("Wingdings", 'J').0, Some('☺'));
+        assert_eq!(of("Wingdings", '\u{F0D8}').0, Some('⮚'));
+        assert_eq!(of("Wingdings 2", '\u{F0F8}').0, Some('※'));
+        assert_eq!(of("Symbol", ' ').0, None);
+        assert_eq!(of("Verdana", 'J').0, None);
+    }
+
+    #[test]
+    fn an_embedded_program_takes_the_advances_given() {
+        let mut font = HYPHEN_NATIVE.to_vec();
+        let advance = |font: &[u8], gid| {
+            let face = Face::parse(font, 0).unwrap();
+            face.glyph_hor_advance(ttf_parser::GlyphId(gid)).unwrap()
+        };
+        // Its seven glyphs' table, shortened to two advances: the other five
+        // glyphs have the second one and a bearing of their own.
+        let (hhea, hmtx) = (244, 408);
+        font[hhea + 35] = 2;
+        for (i, bearing) in (3u16..8).enumerate() {
+            let at = hmtx + 8 + 2 * i;
+            font[at..at + 2].copy_from_slice(&bearing.to_be_bytes());
+        }
+        let (first, last) = (advance(&font, 0), advance(&font, 1));
+        assert_eq!(advance(&font, 6), last);
+        set_advances(&mut font, [(1, 777), (4, 555), (9999, 1)].into_iter());
+        let after = [0, 1, 2, 4, 6].map(|gid| advance(&font, gid));
+        assert_eq!(after, [first, 777, last, 555, last]);
+        let face = Face::parse(&font, 0).unwrap();
+        let bearings = [2, 6].map(|gid| face.glyph_hor_side_bearing(ttf_parser::GlyphId(gid)));
+        assert_eq!(bearings, [Some(3), Some(7)]);
+        set_advances(&mut vec![0; 3], [(1, 777)].into_iter());
+    }
+
+    #[test]
+    fn office_faces_are_found_by_name_and_style() {
+        let (verdana, own) = OfficeFace::find("verdana", false, false).unwrap();
+        assert!(own);
+        // Word: Verdana "i" 562 of 2048 units, "W" 2025.
+        let width = |c| verdana.width_1000(c).unwrap();
+        assert!((width('i') - 274.4).abs() < 0.1, "{}", width('i'));
+        assert!((width('W') - 988.8).abs() < 0.1, "{}", width('W'));
+        assert!(verdana.width_1000('ж').is_some_and(|w| w > 700.0));
+        assert!(verdana.width_1000('ω').is_some_and(|w| w > 700.0));
+        assert_eq!(verdana.width_1000('漢'), None);
+        // Tahoma has no italic: Word slants the upright face. Aptos has a
+        // bold, which is not in the table.
+        let (tahoma, own) = OfficeFace::find("Tahoma", true, true).unwrap();
+        assert!(own && tahoma.bold && !tahoma.italic);
+        assert!(!OfficeFace::find("Aptos", true, false).unwrap().1);
+        assert!(OfficeFace::find("Zqx Alpha", false, false).is_none());
+        assert!(super::super::office_metrics::CHARS.is_sorted());
+    }
 
     #[test]
     fn a_line_has_the_hhea_box_unless_the_build_rewrote_it() {
@@ -1322,6 +1567,7 @@ mod tests {
             data,
             0,
             false,
+            None,
             &FontContext {
                 embedded_fonts: &Default::default(),
                 font_table: &Default::default(),

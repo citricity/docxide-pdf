@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use super::bands::lifted_frame;
 use super::canvas::Content;
 
 use crate::model::{
@@ -711,6 +712,8 @@ fn measure_header_height(
             }
             // A floating table takes no room in the header's flow
             Block::Table(table) if table.position.is_some() => {}
+            // Nor does one in a frame.
+            Block::Table(_) if lifted_frame(block).is_some() => {}
             Block::Table(table) => {
                 let content_w = sp.text_width();
                 let (top_band, bottom_band) = if is_header {
@@ -1538,6 +1541,46 @@ pub(super) fn render_header_footer(
     };
     for (bi, block) in hf.blocks.iter().enumerate() {
         match block {
+            // A table in a frame sits there, out of the flow, as in the body.
+            // ponytail: paragraphs sharing its frame start at the frame's top
+            // too; Word's templates leave them empty.
+            Block::Table(table)
+                if table.position.is_none()
+                    && let Some(fp) = lifted_frame(block) =>
+            {
+                let width = if fp.width > 0.0 { fp.width } else { text_width };
+                let col_widths = table::hf_col_widths(table, ctx, width);
+                let height = if fp.height > 0.0 {
+                    fp.height
+                } else {
+                    table::hf_rows_height(table, &col_widths, ctx, Some(&sub))
+                };
+                let x = resolve_h_position(
+                    fp.h_relative_from,
+                    &fp.h_position,
+                    width.into(),
+                    sp,
+                    sp.margin_left,
+                    text_width,
+                    text_width,
+                    sheet,
+                );
+                let mut y =
+                    anchored_frame_top(fp, height, sp).map_or(cursor_y, |t| sp.page_height - t);
+                table::render_header_footer_table(
+                    table,
+                    sp,
+                    ctx,
+                    content,
+                    &mut y,
+                    (x, width),
+                    &sub,
+                    gradient_specs,
+                    change_bars,
+                    links,
+                    is_header,
+                );
+            }
             Block::Table(table) => {
                 if table.position.is_none() {
                     cursor_y -= prev_space_after;
@@ -1548,6 +1591,7 @@ pub(super) fn render_header_footer(
                     ctx,
                     content,
                     &mut cursor_y,
+                    (sp.margin_left, text_width),
                     &sub,
                     gradient_specs,
                     change_bars,
@@ -1558,9 +1602,24 @@ pub(super) fn render_header_footer(
                 prev_para = None;
             }
             Block::Paragraph(para) if para.frame_props.is_some() => {
-                render_hf_frame_paragraph(
+                // Consecutive paragraphs with the same framePr share one frame,
+                // drawn with its first.
+                pi += 1;
+                let same = |b: &Block| matches!(b, Block::Paragraph(p) if p.frame_props == para.frame_props);
+                if bi > 0 && same(&hf.blocks[bi - 1]) {
+                    continue;
+                }
+                let frame: Vec<&Paragraph> = hf.blocks[bi..]
+                    .iter()
+                    .take_while(|b| same(b))
+                    .filter_map(|b| match b {
+                        Block::Paragraph(p) => Some(p),
+                        Block::Table(_) => None,
+                    })
+                    .collect();
+                render_hf_frame(
                     content,
-                    para,
+                    &frame,
                     ctx,
                     sp,
                     &sub,
@@ -1571,7 +1630,6 @@ pub(super) fn render_header_footer(
                     sheet,
                 );
                 // Frame paragraphs are out-of-flow: do not advance cursor_y
-                pi += 1;
             }
             Block::Paragraph(para) => {
                 let has_para_image = para.image.is_some();
@@ -2010,11 +2068,11 @@ pub(super) fn render_header_footer(
     !fixed && shown.is_some_and(|h| (bound(h) - bound(paginated())).abs() > 0.01)
 }
 
-/// A framed (`w:framePr`) header or footer paragraph: drawn where its frame
-/// sits, out of the flow.
-fn render_hf_frame_paragraph(
+/// A frame (`w:framePr`) of a header or footer, with the paragraphs that share
+/// it one below another: drawn where the frame sits, out of the flow.
+fn render_hf_frame(
     content: &mut Content,
-    para: &Paragraph,
+    paras: &[&Paragraph],
     ctx: &RenderContext,
     sp: &SectionProperties,
     sub: &HfSubstitution,
@@ -2024,100 +2082,125 @@ fn render_hf_frame_paragraph(
     links: &mut Vec<LinkAnnotation>,
     sheet: usize,
 ) {
-    let text_width = sp.text_width();
-    let fp = para.frame_props.as_ref().unwrap();
-    let substituted_runs = substitute_hf_runs(&para.runs, sub);
-    let (font_size, tallest_lhr, tallest_ar) = tallest_run_metrics(&substituted_runs, ctx.fonts);
-    let ascender_ratio = tallest_ar.unwrap_or(0.75);
-    let frame_ls = para.line_spacing.unwrap_or(ctx.doc_line_spacing);
-    let frame_ascent = super::layout::boxed_line_ascent(
-        frame_ls,
-        resolve_line_h(frame_ls, font_size, tallest_lhr),
-        font_size,
-        tallest_lhr,
-        tallest_ar,
-        &substituted_runs,
-        ctx.fonts,
-    )
-    .unwrap_or(font_size * ascender_ratio);
-
-    let lines = build_lines(
-        &substituted_runs,
-        ctx,
-        text_width,
-        ctx.cjk(true, para),
-        &LineOpts {
-            tab_stops: &para.tab_stops,
-            ..Default::default()
-        },
-    );
-    let content_width = lines.iter().map(|l| l.total_width).fold(0.0f32, f32::max);
-
-    // A framePr with an explicit width (w:w) positions a fixed-width
-    // frame box within the anchor area; text then flows from the
-    // frame's left edge. Without a width we fall back to aligning the
-    // text itself (legacy behaviour).
-    let frame_x = if fp.width > 0.0 {
-        resolve_h_position(
-            fp.h_relative_from,
-            &fp.h_position,
-            fp.width.into(),
-            sp,
-            sp.margin_left,
-            text_width,
-            text_width,
-            sheet,
-        ) + para.indent_left
-    } else {
-        resolve_h_position(
-            fp.h_relative_from,
-            &fp.h_position,
-            content_width.into(),
-            sp,
-            sp.margin_left,
-            text_width,
-            text_width,
-            sheet,
-        )
+    struct Laid<'a> {
+        para: &'a Paragraph,
+        lines: Vec<super::layout::TextLine>,
+        /// Down from the frame's top.
+        top: f32,
+        ascent: f32,
+        line_h: f32,
+        text_ascent: f32,
+        content_width: f32,
+    }
+    let Some(fp) = paras.first().and_then(|p| p.frame_props.as_ref()) else {
+        return;
     };
+    let text_width = sp.text_width();
+    let mut laid: Vec<Laid> = Vec::with_capacity(paras.len());
+    let mut height = 0.0;
+    for &para in paras {
+        // ponytail: the first paragraph's space before is dropped, unprobed.
+        if let Some(prev) = laid.last().map(|l| l.para) {
+            height += hf_paragraph_gap(Some(prev), prev.space_after, para, ctx.compat_mode);
+        }
+        let runs = substitute_hf_runs(&para.runs, sub);
+        let (font_size, tallest_lhr, tallest_ar) = hf_run_metrics(&runs, para, ctx.fonts);
+        let text_ascent = font_size * tallest_ar.unwrap_or(0.75);
+        let spacing = para.line_spacing.unwrap_or(ctx.doc_line_spacing);
+        let line_h = resolve_line_h(spacing, font_size, tallest_lhr);
+        let ascent = super::layout::boxed_line_ascent(
+            spacing,
+            line_h,
+            font_size,
+            tallest_lhr,
+            tallest_ar,
+            &runs,
+            ctx.fonts,
+        )
+        .unwrap_or(text_ascent);
+        // A frame with a width of its own wraps its text to it.
+        let line_width = if fp.width > 0.0 {
+            (fp.width - para.indent_left - para.indent_right).max(1.0)
+        } else {
+            text_width
+        };
+        let lines = build_lines(
+            &runs,
+            ctx,
+            line_width,
+            ctx.cjk(true, para),
+            &LineOpts {
+                tab_stops: &para.tab_stops,
+                ..Default::default()
+            },
+        );
+        let top = height;
+        height += lines.len().max(1) as f32 * line_h;
+        laid.push(Laid {
+            para,
+            content_width: lines.iter().map(|l| l.total_width).fold(0.0f32, f32::max),
+            lines,
+            top,
+            ascent,
+            line_h,
+            text_ascent,
+        });
+    }
+    if fp.height > 0.0 {
+        height = if fp.height_exact {
+            fp.height
+        } else {
+            fp.height.max(height)
+        };
+    }
     // vAnchor + w:y pin the frame top to the page/margin, independent
     // of the flowing header/footer cursor. Paragraph-anchored frames
     // keep the in-flow position.
-    let frame_h = if fp.height > 0.0 {
-        fp.height
-    } else {
-        lines.len() as f32 * resolve_line_h(frame_ls, font_size, tallest_lhr)
-    };
-    let frame_top =
-        anchored_frame_top(fp, frame_h, sp).map_or(cursor_y, |top| sp.page_height - top);
-    let frame_baseline = frame_top - frame_ascent;
+    let frame_top = anchored_frame_top(fp, height, sp).map_or(cursor_y, |top| sp.page_height - top);
 
-    // Frame text carries no inline pictures, so no descent is needed.
-    render_paragraph_lines(
-        content,
-        &lines,
-        &Alignment::Left,
-        frame_x,
-        if fp.width > 0.0 {
-            para.indent_left
+    for l in &laid {
+        // A framePr with an explicit width (w:w) positions a fixed-width
+        // frame box within the anchor area; text then flows from the
+        // frame's left edge. Without a width we fall back to aligning the
+        // text itself (legacy behaviour).
+        let (box_width, indent) = if fp.width > 0.0 {
+            (fp.width, l.para.indent_left)
         } else {
-            0.0
-        },
-        content_width,
-        frame_baseline,
-        font_size,
-        (font_size * ascender_ratio, 0.0),
-        lines.len(),
-        links,
-        0.0,
-        ctx.fonts,
-        gradient_specs,
-        change_bars,
-        RenderOpts {
-            page_width: ctx.page_width.get(),
-            ..Default::default()
-        },
-    );
+            (l.content_width, 0.0)
+        };
+        let frame_x = resolve_h_position(
+            fp.h_relative_from,
+            &fp.h_position,
+            box_width.into(),
+            sp,
+            sp.margin_left,
+            text_width,
+            text_width,
+            sheet,
+        ) + indent;
+        // Frame text carries no inline pictures, so no descent is needed.
+        render_paragraph_lines(
+            content,
+            &l.lines,
+            &Alignment::Left,
+            frame_x,
+            indent,
+            l.content_width,
+            frame_top - l.top - l.ascent,
+            l.line_h,
+            (l.text_ascent, 0.0),
+            l.lines.len(),
+            links,
+            0.0,
+            ctx.fonts,
+            gradient_specs,
+            change_bars,
+            RenderOpts {
+                page_width: ctx.page_width.get(),
+                ..Default::default()
+            },
+        );
+    }
 }
 
 /// One of a header or footer paragraph's text boxes: its fill, WordArt or
@@ -2230,12 +2313,12 @@ fn render_hf_textbox(
     let hf_table = |t| super::table::TextboxTable::layout(t, content_w, ctx, Some(sub));
 
     // WordArt (a header watermark) draws its glyphs as warped
-    // outlines, as the body path does.
+    // outlines, as the body path does, with the text itself.
     if tb
         .text_warp
         .as_ref()
         .is_some_and(|w| w.preset != "textNoShape")
-        && super::wordart::render_wordart(
+        && let Some(text) = super::wordart::render_wordart(
             tb,
             content,
             ctx.fonts,
@@ -2257,6 +2340,7 @@ fn render_hf_textbox(
             None,
         )
     {
+        super::wordart::write_text(tb, content, ctx.fonts, &text);
         if rotated {
             content.restore_state();
         }
@@ -2577,14 +2661,14 @@ mod footer_float_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const W_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
     const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
     /// The baselines (PDF y) of the first page of the document `parts` make.
-    fn first_page_baselines(parts: &[(&str, Vec<u8>)]) -> Vec<(String, f32)> {
+    pub(in crate::pdf) fn first_page_baselines(parts: &[(&str, Vec<u8>)]) -> Vec<(String, f32)> {
         use crate::display::Item;
         let mut doc = crate::docx::parse_parts(parts);
         let recording = super::super::canvas::Recording::start();
@@ -2605,6 +2689,136 @@ mod tests {
         let mut out = Vec::new();
         collect(&display.pages[0].items, &mut out);
         out
+    }
+
+    #[test]
+    fn header_paragraphs_in_one_frame_stand_one_below_another() {
+        let framed = |text: &str, x: u32| {
+            format!(
+                r#"<w:p><w:pPr><w:framePr w:w="2104" w:h="5296" w:hRule="exact" w:wrap="around" w:vAnchor="page" w:hAnchor="page" w:x="{x}" w:y="3000"/><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="exact"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+            )
+        };
+        let header = [
+            framed("One", 9000),
+            framed("Two", 9000),
+            framed("Other", 5000),
+        ]
+        .concat();
+        let lines = first_page_baselines(&parts_under_header(
+            &header,
+            "<w:p><w:r><w:t>Body</w:t></w:r></w:p>",
+        ));
+        let y = |text: &str| lines.iter().find(|l| l.0.contains(text)).unwrap().1;
+        assert!((y("One") - y("Two") - 12.0).abs() < 0.1, "{lines:?}");
+        assert!((y("One") - y("Other")).abs() < 0.1, "{lines:?}");
+    }
+
+    #[test]
+    fn a_header_table_in_a_frame_takes_no_room_in_the_flow() {
+        let table = |frame: &str| {
+            format!(
+                r#"<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:trPr><w:trHeight w:val="3000"/></w:trPr><w:tc><w:p><w:pPr>{frame}</w:pPr><w:r><w:t>Logo</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>Line</w:t></w:r></w:p>"#
+            )
+        };
+        let y = |frame: &str| {
+            let parts = parts_under_header(&table(frame), "<w:p><w:r><w:t>Body</w:t></w:r></w:p>");
+            let lines = first_page_baselines(&parts);
+            move |text: &str| lines.iter().find(|l| l.0.contains(text)).unwrap().1
+        };
+        let framed = y(
+            r#"<w:framePr w:w="6000" w:h="2750" w:hRule="exact" w:wrap="around" w:vAnchor="page" w:hAnchor="text" w:x="3000" w:y="4000"/>"#,
+        );
+        let flowing = y("");
+        assert!(framed("Line") - flowing("Line") > 140.0);
+        assert!(framed("Logo") < framed("Line") - 100.0);
+    }
+
+    /// The larger text runs of the page under `header`: its WordArt's.
+    fn header_wordart_runs(header: &str) -> Vec<crate::display::TextRun> {
+        use crate::display::Item;
+        let parts = parts_under_header(header, "<w:p><w:r><w:t>Body</w:t></w:r></w:p>");
+        let mut doc = crate::docx::parse_parts(&parts);
+        let recording = super::super::canvas::Recording::start();
+        super::super::render(&mut doc, &crate::ConvertOptions::default()).unwrap();
+        let display = recording.finish().unwrap();
+        fn collect(items: &[Item], out: &mut Vec<crate::display::TextRun>) {
+            for item in items {
+                match item {
+                    Item::Group(items) => collect(items, out),
+                    Item::Text(run) if run.size * run.matrix[3] > 20.0 => out.push(run.clone()),
+                    _ => {}
+                }
+            }
+        }
+        let mut runs = Vec::new();
+        collect(&display.pages[0].items, &mut runs);
+        runs
+    }
+
+    fn run_text(run: &crate::display::TextRun) -> String {
+        run.glyphs.iter().map(|g| g.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_watermark_is_text_stretched_over_its_box() {
+        // Tahoma has a stand-in's glyphs with its own widths where missing.
+        for font in ["Arial", "Tahoma"] {
+            watermark_fills_its_box(font);
+        }
+    }
+
+    fn watermark_fills_its_box(font: &str) {
+        let runs = header_wordart_runs(&
+            r##"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:300pt;height:60pt" fillcolor="silver" stroked="f"><v:textpath style="font-family:&quot;Arial&quot;;font-size:1pt" string="Pen hallow"/></v:shape></w:pict></w:r></w:p>"##
+            .replace("Arial", font),
+        );
+        let [run] = runs.as_slice() else {
+            panic!("one run, not {}", runs.len());
+        };
+        assert_eq!(run_text(run), "Pen hallow");
+        assert_eq!(run.mode, crate::display::TextMode::Fill);
+        // One point of text is as wide as its share of the 300pt box.
+        let [a, b, c, d, x, _] = run.matrix;
+        assert!(a > 40.0 && d > 40.0 && b == 0.0 && c.abs() < 1e-3);
+        assert!((x - 72.0).abs() < 0.01, "from the box's left edge: {x}");
+        let last = run.glyphs.last().unwrap();
+        let width = a * (last.x + last.advance / 1000.0 * run.size);
+        assert!((width - 300.0).abs() < 1.0, "{font}: {width}pt wide");
+    }
+
+    #[test]
+    fn a_watermarks_shadow_and_kerning_are_text_too() {
+        let runs = header_wordart_runs(
+            r##"<w:p><w:r><w:pict><v:shape xmlns:v="urn:schemas-microsoft-com:vml" type="#_x0000_t136" style="position:absolute;margin-left:0;margin-top:0;width:300pt;height:60pt" fillcolor="silver" stroked="f"><v:shadow on="t" color="#868686" offset="3pt,3pt"/><v:textpath style="font-family:&quot;Arial&quot;;font-size:36pt;v-text-kern:t" string="AVATAR To"/></v:shape></w:pict></w:r></w:p>"##,
+        );
+        let [shadow, text] = runs.as_slice() else {
+            panic!("a shadow and its text, not {} runs", runs.len());
+        };
+        for run in [shadow, text] {
+            assert_eq!(run_text(run), "AVATAR To");
+            assert_eq!(run.mode, crate::display::TextMode::Fill);
+        }
+        let last = text.glyphs.last().unwrap();
+        let width = text.matrix[0] * (last.x + last.advance / 1000.0 * text.size);
+        assert!((width - 300.0).abs() < 1.0, "{width}pt wide");
+    }
+
+    #[test]
+    fn bent_wordart_has_each_letter_as_invisible_text_on_its_outline() {
+        let runs = header_wordart_runs(
+            r#"<w:p><w:r><w:drawing><wp:anchor behindDoc="0" locked="0" layoutInCell="1" allowOverlap="1" simplePos="0" relativeHeight="2"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="3810000" cy="762000"/><wp:wrapNone/><wp:docPr id="1" name="a"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="3810000" cy="762000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:rPr><w:sz w:val="72"/></w:rPr><w:t>Penhallow</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr lIns="0" tIns="0" rIns="0" bIns="0"><a:prstTxWarp prst="textWave1"><a:avLst/></a:prstTxWarp></wps:bodyPr></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>"#,
+        );
+        let letters: Vec<String> = runs.iter().map(run_text).collect();
+        assert_eq!(letters.concat(), "Penhallow");
+        assert_eq!(runs.len(), 9, "each letter has its own place");
+        for (run, next) in runs.iter().zip(&runs[1..]) {
+            assert_eq!(run.mode, crate::display::TextMode::Invisible);
+            assert!(run.matrix[4] < next.matrix[4], "from left to right");
+        }
+        let ys: Vec<f32> = runs.iter().map(|r| r.matrix[5]).collect();
+        let spread = ys.iter().cloned().fold(f32::MIN, f32::max)
+            - ys.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(spread > 3.0, "the baseline waves: {ys:?}");
     }
 
     /// A document whose header is `header` (the content of a w:hdr), 36pt

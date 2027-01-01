@@ -46,8 +46,7 @@ fn para_has_visible_content(para: &CellParagraphLayout) -> bool {
         || para.lines.iter().any(|l| !l.is_blank())
         || !para.floating_images.is_empty()
         || para.image_name.is_some()
-        || para.has_textboxes
-        || para.has_connectors
+        || para.has_shapes
 }
 
 /// Total content height including trailing space_after, matching Word's vAlign calculation.
@@ -604,7 +603,8 @@ fn cell_connector_x(
     }
 }
 
-/// Render floating textboxes and connectors anchored to a cell paragraph.
+/// Render a cell paragraph's SmartArt and the textboxes and connectors anchored
+/// to it.
 fn render_cell_floating_shapes(
     content: &mut Content,
     para: &Paragraph,
@@ -623,8 +623,36 @@ fn render_cell_floating_shapes(
     use super::positioning::render_connector;
 
     let sheet = cell_sheet(tagger, hf_sub, ctx);
+    // Inline ones are the text's, below what floats.
+    let mut inline_top = para_top;
+    for diagram in &para.smartart {
+        let x = cell_x + text_inset + para.indent_left;
+        draw_cell_diagram(content, diagram, (x, inline_top), ctx, tagger);
+        inline_top -= diagram.display_height;
+    }
+    // Floating ones are drawn before the first shape stacked above them.
+    let mut floating: Vec<_> = (para.floating_smartart.iter())
+        .filter_map(|diagram| Some((diagram.anchor.as_ref()?, diagram)))
+        .collect();
+    floating.sort_by_key(|(anchor, _)| anchor.z_index);
+    let mut floating = floating.into_iter().peekable();
+    let mut draw_diagrams_below =
+        |z: u64, content: &mut Content, tagger: &mut Option<CellTagger<'_>>| {
+            while let Some((anchor, diagram)) = floating.next_if(|(a, _)| u64::from(a.z_index) < z)
+            {
+                // Placed like the text boxes below.
+                let h_off = match anchor.h_position {
+                    crate::model::HorizontalPosition::Offset(o) => text_inset + o,
+                    p => p.on_page(sheet).place(0.0, col_w, anchor.width.into()),
+                };
+                let y = para_top - anchor.v_position.offset_or_zero();
+                draw_cell_diagram(content, diagram, (cell_x + h_off, y), ctx, tagger);
+            }
+        };
+
     // Positioned relative to the cell column origin and paragraph top.
     for conn in &para.connectors {
+        draw_diagrams_below(conn.z_index.into(), content, tagger);
         let x = cell_connector_x(
             conn.h_position.on_page(sheet),
             conn.h_relative_from,
@@ -654,6 +682,9 @@ fn render_cell_floating_shapes(
         };
         let tb_x = cell_x + h_off;
         let tb_y_top = para_top - tb.v_offset_pt;
+        if !tb.behind_doc {
+            draw_diagrams_below(tb.z_index.into(), content, tagger);
+        }
         let layer = behind.as_deref_mut().filter(|_| tb.behind_doc);
         let mut shape = layer.is_some().then(super::tagging::artifact_content);
         render_simple_textbox(
@@ -672,6 +703,29 @@ fn render_cell_floating_shapes(
             layer.push((tb.z_index, shape));
         }
     }
+    draw_diagrams_below(u64::MAX, content, tagger);
+}
+
+/// A diagram in a cell, its top left at `(x, y)`.
+fn draw_cell_diagram(
+    content: &mut Content,
+    diagram: &crate::model::SmartArtDiagram,
+    (x, y): (f32, f32),
+    ctx: &RenderContext,
+    tagger: &mut Option<CellTagger<'_>>,
+) {
+    let alt = super::smartart_alt(std::slice::from_ref(diagram));
+    cell_figure(content, tagger, None, (alt.as_deref(), false), |c| {
+        super::smartart::render_smartart(
+            c,
+            diagram,
+            x,
+            y,
+            ctx.fonts,
+            ctx.smartart_font_key,
+            ctx.smartart_image_names,
+        )
+    });
 }
 
 /// Render a nested table inline within a parent cell at the given cursor position.
@@ -2947,13 +3001,15 @@ pub(super) fn render_header_footer_table(
     ctx: &RenderContext,
     content: &mut Content,
     cursor_y: &mut f32,
+    // Left edge and width of the text area, or of the frame it sits in.
+    area: (f32, f32),
     hf_sub: &HfSubstitution,
     gradient_specs: &mut Vec<super::GradientSpec>,
     change_bars: &mut super::layout::ChangeBars,
     links: &mut Vec<LinkAnnotation>,
     is_header: bool,
 ) {
-    let col_widths = hf_col_widths(table, ctx, sp.text_width());
+    let col_widths = hf_col_widths(table, ctx, area.1);
     let row_layouts = compute_row_layouts(table, &col_widths, ctx, Some(hf_sub));
     // A floating table sits at its own position and leaves the header's flow
     // alone (french_sexual: the logo paragraph after it starts at the header top).
@@ -2973,16 +3029,12 @@ pub(super) fn render_header_footer_table(
         (fp.x, &mut float_y)
     } else {
         let total_w: f32 = col_widths.iter().sum();
-        let area = (sp.margin_left, sp.text_width());
         (
             aligned_table_left(table, area, total_w, ctx.compat_mode),
             cursor_y,
         )
     };
-    let edges = (
-        area_origin(table, sp.margin_left),
-        sp.margin_left + sp.text_width(),
-    );
+    let edges = (area_origin(table, area.0), area.0 + area.1);
     let _origin = table_origin(ctx, table, edges, table_left, col_widths.iter().sum());
 
     let merge_spans = compute_merge_spans(table, &row_layouts);
@@ -3501,5 +3553,150 @@ mod floating_nested_visibility_tests {
         }];
         assert_eq!(items[0].height(), 0.0);
         assert!(cell_has_visible_content(&items));
+    }
+}
+
+#[cfg(test)]
+mod cell_drawing_tests {
+    use super::super::header_footer::tests::first_page_baselines;
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+    const RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    /// The baselines of a one-cell table: `graphic` with the run content
+    /// `title` in its paragraph, then "after".
+    fn cell(
+        title: &str,
+        container: &str,
+        graphic: &str,
+        rel: &str,
+        part: (&str, Vec<u8>),
+    ) -> Vec<(String, f32)> {
+        let document = format!(
+            r#"<w:document {NS}><w:body><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="4000" w:type="dxa"/></w:tcPr><w:p><w:r><w:drawing>{container}{graphic}{}</w:drawing></w:r><w:r>{title}</w:r></w:p><w:p><w:r><w:t>after</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p/><w:sectPr/></w:body></w:document>"#,
+            if container.contains("<wp:anchor") {
+                "</wp:anchor>"
+            } else {
+                "</wp:inline>"
+            }
+        );
+        let rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rel}</Relationships>"#
+        );
+        first_page_baselines(&[
+            ("word/document.xml", document.into_bytes()),
+            ("word/_rels/document.xml.rels", rels.into_bytes()),
+            part,
+        ])
+    }
+
+    fn anchor(top_pt: i32, wrap: &str) -> String {
+        anchor_at((0, top_pt), 190, wrap)
+    }
+
+    /// A drawing 50pt tall and `w` wide, at `(x, y)` from its paragraph.
+    fn anchor_at((x, y): (i32, i32), w: i32, wrap: &str) -> String {
+        format!(
+            r#"<wp:anchor behindDoc="0" layoutInCell="1" relativeHeight="1"><wp:positionH relativeFrom="column"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>{}</wp:posOffset></wp:positionV><wp:extent cx="{}" cy="635000"/>{wrap}<wp:docPr id="1" name="d"/>"#,
+            x * 12700,
+            y * 12700,
+            w * 12700
+        )
+    }
+
+    fn baseline(lines: &[(String, f32)], text: &str) -> f32 {
+        let line = lines.iter().find(|(t, _)| t == text);
+        line.unwrap_or_else(|| panic!("no {text:?} in {lines:?}")).1
+    }
+
+    /// `cell` with a diagram that says "Step".
+    fn diagram_cell(title: &str, container: &str) -> Vec<(String, f32)> {
+        let graphic = r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" r:dm="rId1" r:lo="rId1" r:qs="rId1" r:cs="rId1"/></a:graphicData></a:graphic>"#;
+        let drawing = r#"<dsp:drawing xmlns:dsp="http://schemas.microsoft.com/office/drawing/2008/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dsp:spTree><dsp:sp><dsp:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="381000"/></a:xfrm><a:prstGeom prst="rect"/></dsp:spPr><dsp:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="1000"/><a:t>Step</a:t></a:r></a:p></dsp:txBody><dsp:txXfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="381000"/></dsp:txXfrm></dsp:sp></dsp:spTree></dsp:drawing>"#;
+        let rel = r#"<Relationship Id="rId9" Type="http://schemas.microsoft.com/office/2007/relationships/diagramDrawing" Target="diagrams/drawing1.xml"/>"#;
+        let part = ("word/diagrams/drawing1.xml", drawing.as_bytes().to_vec());
+        cell(title, container, graphic, rel, part)
+    }
+
+    #[test]
+    fn a_cells_diagram_is_drawn() {
+        let inline =
+            r#"<wp:inline><wp:extent cx="2413000" cy="635000"/><wp:docPr id="1" name="d"/>"#;
+        for container in [&anchor(60, "<wp:wrapNone/>"), inline] {
+            let lines = diagram_cell(TITLE, container);
+            let step = baseline(&lines, "Step");
+            if container != inline {
+                let below = baseline(&lines, "Title") - step;
+                assert!((50.0..75.0).contains(&below), "{below}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cells_diagram_is_stacked_among_its_text_boxes() {
+        for (box_z, order) in [(0, ["Box", "Step"]), (9, ["Step", "Box"])] {
+            let text_box = format!(
+                r#"<w:drawing><wp:anchor behindDoc="0" layoutInCell="1" relativeHeight="{box_z}"><wp:positionH relativeFrom="column"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="paragraph"><wp:posOffset>762000</wp:posOffset></wp:positionV><wp:extent cx="1270000" cy="381000"/><wp:wrapNone/><wp:docPr id="2" name="b"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:cNvSpPr txBox="1"/><wps:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1270000" cy="381000"/></a:xfrm><a:prstGeom prst="rect"/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Box</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing>"#
+            );
+            let lines = diagram_cell(&text_box, &anchor(60, "<wp:wrapNone/>"));
+            let painted: Vec<&str> = (lines.iter().map(|l| l.0.as_str()))
+                .filter(|t| ["Box", "Step"].contains(t))
+                .collect();
+            assert_eq!(painted, order);
+        }
+    }
+
+    fn picture_cell(title: &str, container: &str) -> Vec<(String, f32)> {
+        let graphic = r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rId1"/><a:stretch/></pic:blipFill><pic:spPr/></pic:pic></a:graphicData></a:graphic>"#;
+        let rel =
+            format!(r#"<Relationship Id="rId1" Type="{RELS}/image" Target="media/image1.png"/>"#);
+        let mut png = Vec::new();
+        image::RgbImage::new(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        cell(
+            title,
+            container,
+            graphic,
+            &rel,
+            ("word/media/image1.png", png),
+        )
+    }
+
+    const TITLE: &str = "<w:t>Title</w:t>";
+    const SQUARE: &str = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
+
+    #[test]
+    fn a_picture_below_a_cells_line_leaves_it_whole() {
+        // 190pt of the cell's 200pt: no room beside it.
+        let lines = picture_cell(TITLE, &anchor(20, SQUARE));
+        let below = baseline(&lines, "Title") - baseline(&lines, "after");
+        assert!(
+            (55.0..80.0).contains(&below),
+            "after goes under the picture: {below}"
+        );
+    }
+
+    #[test]
+    fn tabbed_text_keeps_clear_of_its_lower_picture() {
+        // The lines above "after", beside an 80pt picture under the first.
+        let lines = |title: &str, wrap: &str| {
+            let lines = picture_cell(title, &anchor_at((0, 20), 80, wrap));
+            let mut ys: Vec<f32> = lines.iter().map(|l| l.1).collect();
+            ys.dedup();
+            ys.len() - 1
+        };
+        let one = "<w:t>a</w:t><w:tab/><w:t>b</w:t>";
+        assert_eq!((lines(one, SQUARE), lines(one, "<wp:wrapNone/>")), (1, 1));
+        let words = "word ".repeat(18);
+        let long = format!("<w:t>a</w:t><w:tab/><w:t>{words}</w:t>");
+        assert!(lines(&long, SQUARE) > lines(&long, "<wp:wrapNone/>"));
+    }
+
+    #[test]
+    fn text_stays_left_of_a_picture_at_a_cells_right_edge() {
+        let lines = picture_cell(TITLE, &anchor_at((145, 20), 40, SQUARE));
+        let below = baseline(&lines, "Title") - baseline(&lines, "after");
+        assert!((5.0..30.0).contains(&below), "{below}");
     }
 }

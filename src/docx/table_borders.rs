@@ -302,6 +302,30 @@ mod border_conflict_tests {
     }
 
     #[test]
+    fn cell_spacing_comes_from_the_table_style_too() {
+        let top = |own: &str| {
+            let document = format!(
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblPr><w:tblStyle w:val="Child"/>{own}</w:tblPr><w:tblGrid><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>"#
+            );
+            let styles = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="table" w:styleId="Base"><w:tblPr><w:tblCellSpacing w:w="20" w:type="dxa"/></w:tblPr></w:style><w:style w:type="table" w:styleId="Child"><w:basedOn w:val="Base"/></w:style></w:styles>"#;
+            let doc = crate::docx::parse_parts(&[
+                ("word/document.xml", document.as_str()),
+                ("word/styles.xml", styles),
+            ]);
+            let Block::Table(table) = &doc.sections[0].blocks[0] else {
+                panic!("expected table")
+            };
+            table.rows[0].cells[0].cell_margins.map(|m| m.top)
+        };
+        assert_eq!(top(""), Some(2.0));
+        assert_eq!(
+            top(r#"<w:tblCellSpacing w:w="40" w:type="dxa"/>"#),
+            Some(4.0)
+        );
+        assert_eq!(top(r#"<w:tblCellSpacing w:w="0" w:type="dxa"/>"#), None);
+    }
+
+    #[test]
     fn default_side_margins_need_a_default_style_or_tbl_cell_mar() {
         let left = |styles: Option<&str>, tbl_pr: &str| {
             let xml = format!(

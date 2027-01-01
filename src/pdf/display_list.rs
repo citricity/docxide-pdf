@@ -28,6 +28,8 @@ const MAX_FORM_DEPTH: usize = 8;
 pub(super) struct RecordedPage {
     pub(super) width: f32,
     pub(super) height: f32,
+    /// The document's background colour over the whole sheet.
+    pub(super) background: Option<Vec<Rec>>,
     /// Headers and footers, zoomed with the body when the page shows comments.
     pub(super) header_footer: Option<Vec<Rec>>,
     pub(super) borders: Option<Vec<Rec>>,
@@ -97,6 +99,9 @@ impl<'a> Builder<'a> {
         // Headers, footers, borders and the comment pane are artifacts, as
         // `tagging::wrap_artifact` writes them.
         let mut items = Vec::new();
+        if let Some(background) = page.background {
+            items.push(Item::Group(artifact(self.stream(background), None)));
+        }
         if let Some(header_footer) = page.header_footer {
             let mut group: Vec<Item> = page.zoom.map(Item::Transform).into_iter().collect();
             group.extend(artifact(
@@ -844,6 +849,7 @@ mod tests {
         let page = RecordedPage {
             width: 100.0,
             height: 100.0,
+            background: Some(vec![square()]),
             header_footer: Some(vec![square()]),
             borders: Some(vec![square()]),
             zoom: None,
@@ -853,10 +859,23 @@ mod tests {
         };
         builder.add_page(page, Vec::new(), &[]);
         let items = &builder.document.pages[0].items;
-        let [Item::Group(header), Item::Group(borders), Item::Group(body)] = items.as_slice()
+        let [
+            Item::Group(background),
+            Item::Group(header),
+            Item::Group(borders),
+            Item::Group(body),
+        ] = items.as_slice()
         else {
             panic!("unexpected items: {items:?}");
         };
+        assert!(matches!(
+            background.as_slice(),
+            [
+                Item::BeginMarked(Mark::Artifact(None)),
+                Item::Fill { .. },
+                Item::EndMarked
+            ]
+        ));
         assert!(matches!(
             header.as_slice(),
             [

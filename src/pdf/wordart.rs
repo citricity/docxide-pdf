@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use super::canvas::Content;
+use super::canvas::{Content, TjItem};
 use pdf_writer::types::TextRenderingMode;
 use pdf_writer::{Name, Str};
 
@@ -228,15 +228,91 @@ fn collect_text_info(tb: &Textbox) -> Option<WordArtTextInfo> {
     Some(info)
 }
 
-/// WordArt drawn as glyph outlines carries no text: draw its text again in
-/// rendering mode 3 (neither filled nor stroked) from `(x, top)`, for screen
-/// readers, search and copy.
-pub(super) fn invisible_text(
+/// Where one character of WordArt was drawn: the text matrix that puts its
+/// glyph, set at the run's font size, over the drawn outline.
+#[derive(Clone, Copy)]
+pub(super) struct PlacedChar {
+    ch: char,
+    matrix: [f32; 6],
+}
+
+impl PlacedChar {
+    /// The character whose advance runs from `start` to `end` on the drawn
+    /// baseline and whose em reaches from there to `em_top`, the point drawn
+    /// one em over the middle of the advance. None when that is no area.
+    fn new(
+        ch: char,
+        (advance, font_size): (f64, f64),
+        start: (f64, f64),
+        end: (f64, f64),
+        em_top: (f64, f64),
+    ) -> Option<Self> {
+        if advance <= 0.0 || font_size <= 0.0 {
+            return None;
+        }
+        let mid = ((start.0 + end.0) / 2.0, (start.1 + end.1) / 2.0);
+        let matrix = [
+            (end.0 - start.0) / advance,
+            (end.1 - start.1) / advance,
+            (em_top.0 - mid.0) / font_size,
+            (em_top.1 - mid.1) / font_size,
+            start.0,
+            start.1,
+        ]
+        .map(|v| v as f32);
+        let area = matrix[0] * matrix[3] - matrix[1] * matrix[2];
+        (matrix.iter().all(|v| v.is_finite()) && area.abs() > 1e-6).then_some(Self { ch, matrix })
+    }
+}
+
+/// Where a WordArt box's text went.
+pub(super) enum WordArtText {
+    /// Drawn as glyph outlines, each character here.
+    Outlined(Vec<PlacedChar>),
+    /// Not drawn yet: an envelope with straight, level edges only stretches the
+    /// text, so it is set as text from its first character's place on.
+    Stretched(StretchedText),
+}
+
+/// Text stretched as a whole, with one text matrix.
+pub(super) struct StretchedText {
+    first: PlacedChar,
+    /// How far each character pulls the next one back, in thousandths of the
+    /// font size.
+    kerns: Vec<f32>,
+}
+
+impl StretchedText {
+    /// Show it in a text object, in the colour and mode set.
+    fn show(&self, content: &mut Content, entry: &FontEntry, info: &WordArtTextInfo) {
+        content
+            .set_font(Name(entry.pdf_name.as_bytes()), info.font_size)
+            .set_text_matrix(self.first.matrix);
+        // Below a font unit it is the widths' rounding.
+        if self.kerns.iter().all(|k| k.abs() < 0.5) {
+            content.show(Str(&entry.encode(&info.total_text)));
+            return;
+        }
+        let mut items = Vec::new();
+        for (ch, &kern) in info.total_text.chars().zip(&self.kerns) {
+            items.push(TjItem::Text(entry.encode(ch.encode_utf8(&mut [0; 4]))));
+            if kern.abs() >= 0.5 {
+                items.push(TjItem::Adjust(kern));
+            }
+        }
+        content.show_positioned(&items);
+    }
+}
+
+/// Write the text of a WordArt box that `render_wordart` handled: stretched
+/// text as such, and over outlines, which carry no text, each character again
+/// in rendering mode 3 (neither filled nor stroked). It lies where the letters
+/// are drawn, for screen readers, search, copy and redaction.
+pub(super) fn write_text(
     tb: &Textbox,
     content: &mut Content,
     seen_fonts: &HashMap<String, FontEntry>,
-    x: f32,
-    top: f32,
+    text: &WordArtText,
 ) {
     let Some(info) = collect_text_info(tb) else {
         return;
@@ -245,13 +321,32 @@ pub(super) fn invisible_text(
         return;
     };
     content.save_state();
-    content
-        .begin_text()
-        .set_font(Name(entry.pdf_name.as_bytes()), info.font_size)
-        .set_text_rendering_mode(TextRenderingMode::Invisible)
-        .next_line(x, top - info.font_size)
-        .show(Str(&entry.encode(&info.total_text)))
-        .end_text();
+    match text {
+        WordArtText::Outlined(placed) => {
+            content
+                .begin_text()
+                .set_font(Name(entry.pdf_name.as_bytes()), info.font_size)
+                .set_text_rendering_mode(TextRenderingMode::Invisible);
+            for c in placed {
+                content
+                    .set_text_matrix(c.matrix)
+                    .show(Str(&entry.encode(c.ch.encode_utf8(&mut [0; 4]))));
+            }
+        }
+        WordArtText::Stretched(text) => {
+            fill_color_or_black(content, resolve_fill_color(&info.fill, info.text_color));
+            content.begin_text();
+            match (&info.outline, &info.fill) {
+                (Some(outline), fill) => apply_text_outline(content, outline, fill.as_ref()),
+                (None, Some(TextFill::NoFill)) => {
+                    content.set_text_rendering_mode(TextRenderingMode::Invisible);
+                }
+                _ => {}
+            }
+            text.show(content, entry, &info);
+        }
+    }
+    content.end_text();
     content.restore_state();
 }
 
@@ -425,6 +520,12 @@ impl SampledBoundary {
         y0 + t * (y1 - y0)
     }
 
+    /// Whether the boundary is one level line.
+    fn is_level(&self) -> bool {
+        let y = self.points.first().map_or(0.0, |p| p.1);
+        self.points.iter().all(|p| (p.1 - y).abs() < 1e-3)
+    }
+
     fn max_y(&self) -> f64 {
         self.points
             .iter()
@@ -514,10 +615,12 @@ pub(super) struct WarpPaint<'a> {
     pub alpha_states: Option<&'a mut HashSet<u8>>,
 }
 
-/// Draw a text-warp preset's text as glyph outlines: through the envelope for
+/// Draw a text-warp preset's text as glyph outlines (`write_text` adds the
+/// text itself): through the envelope for
 /// two-boundary presets and, given `on_path` (the box's left, top and inner
-/// width), along the path for arch and circle presets. Returns false (having
-/// drawn nothing) when the text is to be laid out flat instead.
+/// width), along the path for arch and circle presets. Returns where the text
+/// went, or None (having drawn nothing) when the text is to be laid
+/// out flat instead.
 pub(super) fn render_wordart(
     tb: &Textbox,
     content: &mut Content,
@@ -525,15 +628,25 @@ pub(super) fn render_wordart(
     rect: WarpRect,
     paint: WarpPaint,
     on_path: Option<(f32, f32, f32)>,
-) -> bool {
-    let Some((info, font_data, face_index)) = prepare(tb, seen_fonts) else {
-        return false;
-    };
-    let Some(face) = ttf_parser::Face::parse(&font_data, face_index).ok() else {
-        return false;
-    };
-    render_warped(tb, &info, &face, content, rect, paint)
-        || on_path.is_some_and(|(x, top, w)| render_on_path(tb, &info, &face, content, x, top, w))
+) -> Option<WordArtText> {
+    let (info, font_data, face_index) = prepare(tb, seen_fonts)?;
+    let face = ttf_parser::Face::parse(&font_data, face_index).ok()?;
+    // The PDF's font of the outlines' own face.
+    let set_in = seen_fonts
+        .get(&info.font_key)
+        .filter(|e| e.font_source.is_some());
+    render_warped(tb, &info, &face, set_in, content, rect, paint).or_else(|| {
+        let (x, top, w) = on_path?;
+        render_on_path(tb, &info, &face, set_in, content, x, top, w)
+    })
+}
+
+/// Whether the PDF font draws `ch` itself.
+fn has_char(entry: &FontEntry, ch: char) -> bool {
+    entry
+        .char_to_gid
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&ch))
 }
 
 /// The ink box of `char_advances` set on one baseline from x = 0 and leaning
@@ -642,13 +755,12 @@ fn render_warped(
     tb: &Textbox,
     info: &WordArtTextInfo,
     face: &ttf_parser::Face,
+    set_in: Option<&FontEntry>,
     content: &mut Content,
     rect: WarpRect,
     paint: WarpPaint,
-) -> bool {
-    let Some(warp) = &tb.text_warp else {
-        return false;
-    };
+) -> Option<WordArtText> {
+    let warp = tb.text_warp.as_ref()?;
 
     let units_per_em = face.units_per_em() as f64;
     let scale = info.font_size as f64 / units_per_em;
@@ -658,7 +770,8 @@ fn render_warped(
     // table has them). ponytail: DrawingML warps are left unkerned, none of
     // the probes had a kerned pair.
     let kern = tb.fit_shape && info.kern;
-    let char_advances = compute_char_advances(face, &info.total_text, scale, kern);
+    let char_advances =
+        compute_char_advances(face, set_in, &info.total_text, info.font_size as f64, kern);
     let total_advance: f64 = char_advances.iter().map(|(_, a)| a).sum();
     // Italic in a face that has none leans as it does in running text (the
     // banner's Impact "I": 8.59pt over its 47.77pt at 0.5294 the width).
@@ -682,9 +795,7 @@ fn render_warped(
             .flatten();
         (rect.w as f64, fitshape_source(line, ink, tb.fit_ink))
     } else {
-        let Some(ink) = ink_box(face, &char_advances, scale, shear) else {
-            return false;
-        };
+        let ink = ink_box(face, &char_advances, scale, shear)?;
         let w = if tb.no_text_wrap {
             total_advance
         } else {
@@ -696,7 +807,7 @@ fn render_warped(
     let Some((top_boundary, bottom_boundary)) =
         evaluate_warp_boundaries(&warp.preset, &warp.adjustments, env_w, env_h)
     else {
-        return false;
+        return None;
     };
 
     // An unwrapped box that fits its text shrinks to it from where its
@@ -712,44 +823,98 @@ fn render_warped(
     // so boundary y=0 is bottom of envelope, y=boundary_h is top.
     let env_bottom = rect.top as f64 - top_boundary.max_y();
 
+    // Where a point of the text set on one line from the origin is drawn.
+    let warp = |x: f64, y: f64| {
+        let (u, v) = ((x - u0) / u_span, (y - v0) / v_span);
+        let (wx, wy) = warp_point(u, v, env_w, &top_boundary, &bottom_boundary);
+        (env_x + wx, env_bottom + wy)
+    };
     let emit = |content: &mut Content| {
         emit_all_glyphs(
             face,
             &char_advances,
             content,
             |cursor_x, gx_font, gy_font| {
-                let u = (cursor_x + (gx_font + shear * gy_font) * scale - u0) / u_span;
-                let v = (gy_font * scale - v0) / v_span;
-                let (wx, wy) = warp_point(u, v, env_w, &top_boundary, &bottom_boundary);
-                ((env_x + wx) as f32, (env_bottom + wy) as f32)
+                let x = cursor_x + (gx_font + shear * gy_font) * scale;
+                let (x, y) = warp(x, gy_font * scale);
+                (x as f32, y as f32)
             },
         );
     };
-
-    content.save_state();
-
+    let em = info.font_size as f64;
+    let mut cursor_x = 0.0;
+    let placed = char_advances
+        .iter()
+        .filter_map(|&(ch, advance)| {
+            let (x0, x1) = (cursor_x, cursor_x + advance);
+            cursor_x = x1;
+            let top = warp((x0 + x1) / 2.0 + shear * em, em);
+            PlacedChar::new(ch, (advance, em), warp(x0, 0.0), warp(x1, 0.0), top)
+        })
+        .collect::<Vec<_>>();
     // Word draws the shadow under the text: a copy of the drawn glyphs scaled
     // about its `algn` point of the rect, then moved by `dist`.
     // ponytail: a blurred shadow needs a raster, as the shape glow has.
     let shadow = find_text_shadow(tb).filter(|s| {
         !s.relief && s.blur_pt <= 0.0 && (s.alpha >= 1.0 || paint.alpha_states.is_some())
     });
-    if let Some(sh) = shadow {
-        content.save_state();
-        if let Some(states) = paint.alpha_states.filter(|_| sh.alpha < 1.0) {
-            set_fill_and_stroke_alpha(content, sh.alpha, states);
-        }
+    let shadow_matrix = shadow.map(|sh| {
         let ax = (env_x + sh.anchor.0 as f64 * env_w) as f32;
         let ay = rect.top - sh.anchor.1 * rect.h;
         let (sx, sy) = sh.scale;
-        content.transform([
+        [
             sx,
             0.0,
             0.0,
             sy,
             ax * (1.0 - sx) + sh.offset_x,
             ay * (1.0 - sy) + sh.offset_y,
-        ]);
+        ]
+    });
+    let shadow_outline = info
+        .outline
+        .as_ref()
+        .filter(|_| shadow.is_some_and(|sh| !sh.glyphs_only));
+    // Text a viewer can select is text a redaction can take out, where an
+    // outline would stay behind its box. Gradients and a shadow's own outline
+    // are painted on outlines.
+    if let Some(entry) = set_in
+        && info.total_text.chars().all(|c| has_char(entry, c))
+        && top_boundary.is_level()
+        && bottom_boundary.is_level()
+        && shadow_outline.is_none()
+        && !matches!(info.fill, Some(TextFill::Gradient { .. }))
+        && let Some(&first) = placed.first()
+        && char_advances.first().is_some_and(|&(ch, _)| ch == first.ch)
+    {
+        let kerns = char_advances
+            .iter()
+            .map(|&(ch, advance)| (entry.char_width_1000(ch) as f64 - advance / em * 1000.0) as f32)
+            .collect();
+        let text = StretchedText { first, kerns };
+        if let (Some(sh), Some(matrix)) = (shadow, shadow_matrix) {
+            content.save_state();
+            if let Some(states) = paint.alpha_states.filter(|_| sh.alpha < 1.0) {
+                set_fill_and_stroke_alpha(content, sh.alpha, states);
+            }
+            content.transform(matrix);
+            fill_rgb(content, sh.color);
+            content.begin_text();
+            text.show(content, entry, info);
+            content.end_text();
+            content.restore_state();
+        }
+        return Some(WordArtText::Stretched(text));
+    }
+
+    content.save_state();
+
+    if let (Some(sh), Some(matrix)) = (shadow, shadow_matrix) {
+        content.save_state();
+        if let Some(states) = paint.alpha_states.filter(|_| sh.alpha < 1.0) {
+            set_fill_and_stroke_alpha(content, sh.alpha, states);
+        }
+        content.transform(matrix);
         fill_rgb(content, sh.color);
         emit(content);
         content.fill_nonzero();
@@ -758,7 +923,7 @@ fn render_warped(
         // at 100%, 6pt at 200%). Stroked only outside the glyphs (even-odd
         // with a rect round them), so a translucent shadow's edge is not
         // painted twice.
-        if let Some(outline) = info.outline.as_ref().filter(|_| !sh.glyphs_only) {
+        if let Some(outline) = shadow_outline {
             let pad = outline.width_pt;
             let (x0, y0) = (env_x as f32 - pad, rect.top - rect.h - pad);
             content.rect(x0, y0, env_w as f32 + 2.0 * pad, rect.h + 2.0 * pad);
@@ -814,7 +979,7 @@ fn render_warped(
     }
 
     content.restore_state();
-    true
+    Some(WordArtText::Outlined(placed))
 }
 
 // ---------------------------------------------------------------------------
@@ -927,39 +1092,37 @@ impl ArcLengthPath {
 }
 
 /// Render text along a single path (for arch/circle presets).
-/// Returns true if rendering succeeded.
+/// Returns where the text went, or None if it drew nothing.
 fn render_on_path(
     tb: &Textbox,
     info: &WordArtTextInfo,
     face: &ttf_parser::Face,
+    set_in: Option<&FontEntry>,
     content: &mut Content,
     tb_x: f32,
     tb_y_top: f32,
     content_w: f32,
-) -> bool {
-    let Some(warp) = &tb.text_warp else {
-        return false;
-    };
+) -> Option<WordArtText> {
+    let warp = tb.text_warp.as_ref()?;
 
     let units_per_em = face.units_per_em() as f64;
     let scale = info.font_size as f64 / units_per_em;
 
-    let char_advances = compute_char_advances(face, &info.total_text, scale, false);
+    let char_advances =
+        compute_char_advances(face, set_in, &info.total_text, info.font_size as f64, false);
     let total_advance: f64 = char_advances.iter().map(|(_, a)| a).sum();
 
-    let Some(def) = geometry::text_warp_definitions::lookup_text_warp(&warp.preset) else {
-        return false;
-    };
+    let def = geometry::text_warp_definitions::lookup_text_warp(&warp.preset)?;
     let boundary_w = total_advance;
     let boundary_h = tb.height_pt as f64;
     let shape = geometry::evaluate_def(def, boundary_w, boundary_h, &warp.adjustments);
     if shape.paths.is_empty() {
-        return false;
+        return None;
     }
     let arc_path = ArcLengthPath::from_commands(&shape.paths[0].commands);
     let total_arc = arc_path.total_length();
     if total_arc < 1.0 {
-        return false;
+        return None;
     }
 
     let fill_color = resolve_fill_color(&info.fill, info.text_color);
@@ -971,55 +1134,71 @@ fn render_on_path(
     let x_offset = (content_w as f64 - boundary_w) / 2.0;
     let path_anchor = info.font_size as f64 / 2.0;
 
+    // Where a point of the character with `advance` that starts `cursor_s`
+    // along the path is drawn, from its origin.
+    let on_path = |cursor_s: f64, advance: f64| {
+        let char_center_s = cursor_s + advance / 2.0;
+        let (cx, cy) = arc_path.position_at(char_center_s);
+        let (sin_a, cos_a) = arc_path.tangent_at(char_center_s).sin_cos();
+        move |x: f64, y: f64| {
+            let (lx, ly) = (x - advance / 2.0, y - path_anchor);
+            let rx = lx * cos_a - ly * sin_a;
+            let ry = lx * sin_a + ly * cos_a;
+            (
+                tb_x as f64 + x_offset + cx + rx,
+                tb_y_top as f64 - boundary_h + cy + ry,
+            )
+        }
+    };
     let emit_on_path = |content: &mut Content| {
         let mut cursor_s = start_s;
         for &(ch, advance) in &char_advances {
-            let Some(glyph) = extract_glyph_path(face, ch) else {
-                cursor_s += advance;
-                continue;
-            };
-
-            let char_center_s = cursor_s + advance / 2.0;
-            let (cx, cy) = arc_path.position_at(char_center_s);
-            let angle = arc_path.tangent_at(char_center_s);
-            let cos_a = angle.cos();
-            let sin_a = angle.sin();
-
-            let transform_pt = |gx_font: f64, gy_font: f64| -> (f32, f32) {
-                let lx = gx_font * scale - advance / 2.0;
-                let ly = gy_font * scale - path_anchor;
-                let rx = lx * cos_a - ly * sin_a;
-                let ry = lx * sin_a + ly * cos_a;
-                let pdf_x = (tb_x as f64 + x_offset + cx + rx) as f32;
-                let pdf_y = (tb_y_top as f64 - boundary_h + cy + ry) as f32;
-                (pdf_x, pdf_y)
-            };
-
-            emit_glyph_commands(&glyph, content, transform_pt);
+            if let Some(glyph) = extract_glyph_path(face, ch) {
+                let at = on_path(cursor_s, advance);
+                emit_glyph_commands(&glyph, content, |gx, gy| {
+                    let (x, y) = at(gx * scale, gy * scale);
+                    (x as f32, y as f32)
+                });
+            }
             cursor_s += advance;
         }
     };
+    let em = info.font_size as f64;
+    let mut cursor_s = start_s;
+    let placed = char_advances
+        .iter()
+        .filter_map(|&(ch, advance)| {
+            let at = on_path(cursor_s, advance);
+            cursor_s += advance;
+            let top = at(advance / 2.0, em);
+            PlacedChar::new(ch, (advance, em), at(0.0, 0.0), at(advance, 0.0), top)
+        })
+        .collect();
 
     emit_on_path(content);
 
     fill_and_stroke_glyphs(content, &info.outline, &info.fill, emit_on_path);
 
     content.restore_state();
-    true
+    Some(WordArtText::Outlined(placed))
 }
 
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
 
-/// Each character with its advance in points, the kerning with the next
-/// character added when `kern` is on.
+/// The text's advances in points at the text's own size: those of `set_in`,
+/// the PDF font (a stand-in is embedded with the missing font's widths), else
+/// the face's own. The kerning with the next character is added when `kern` is
+/// on.
 fn compute_char_advances(
     face: &ttf_parser::Face,
+    set_in: Option<&FontEntry>,
     text: &str,
-    scale: f64,
+    font_size: f64,
     kern: bool,
 ) -> Vec<(char, f64)> {
+    let scale = font_size / face.units_per_em() as f64;
     let mut advances: Vec<(char, f64)> = Vec::with_capacity(text.len());
     let mut prev = None;
     for ch in text.chars() {
@@ -1028,8 +1207,11 @@ fn compute_char_advances(
         {
             last.1 += kern_table_units(face, left, right) as f64 * scale;
         }
-        let adv = gid.and_then(|gid| face.glyph_hor_advance(gid)).unwrap_or(0);
-        advances.push((ch, adv as f64 * scale));
+        let adv = match set_in.filter(|e| has_char(e, ch)) {
+            Some(entry) => entry.char_width_1000(ch) as f64 / 1000.0 * font_size,
+            None => gid.and_then(|gid| face.glyph_hor_advance(gid)).unwrap_or(0) as f64 * scale,
+        };
+        advances.push((ch, adv));
         prev = gid;
     }
     advances
@@ -1099,7 +1281,7 @@ mod tests {
         let data = include_bytes!("../fonts/testdata/kern-and-gpos.ttf");
         let face = ttf_parser::Face::parse(data, 0).unwrap();
         let widths = |text, kern| -> Vec<f64> {
-            compute_char_advances(&face, text, 0.01, kern)
+            compute_char_advances(&face, None, text, 10.0, kern)
                 .iter()
                 .map(|a| a.1)
                 .collect()
@@ -1107,7 +1289,7 @@ mod tests {
         assert_eq!(widths("fikt", false), [3.0, 2.5, 5.0, 3.5]);
         assert_eq!(widths("fikt", true), [2.7, 2.5, 5.0, 3.5]);
 
-        let advances = compute_char_advances(&face, "fi", 0.01, true);
+        let advances = compute_char_advances(&face, None, "fi", 10.0, true);
         let upright = ink_box(&face, &advances, 0.01, 0.0).unwrap();
         assert_eq!(upright, [0.5, 0.0, 4.7, 7.0]);
         // Leaning 87/256: the foot stays, the top right corner moves 700

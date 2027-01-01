@@ -58,6 +58,11 @@ pub(super) fn margin_twips(mar: roxmltree::Node, primary: &str, fallback: &str) 
         .and_then(|n| twips_attr(n, "w"))
 }
 
+/// The `w:tblCellSpacing` of a table's, a row's or a table style's properties.
+pub(super) fn cell_spacing(pr: Option<roxmltree::Node>) -> Option<f32> {
+    twips_attr(wml(pr?, "tblCellSpacing")?, "w")
+}
+
 fn merge_cell_margins(mar: roxmltree::Node, base: CellMargins) -> CellMargins {
     CellMargins {
         top: wml(mar, "top")
@@ -467,11 +472,9 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
     let num_rows = tbl_rows.len();
     let num_cols = col_widths.len();
 
-    let cell_spacing = |pr: Option<roxmltree::Node>| {
-        pr.and_then(|pr| wml(pr, "tblCellSpacing"))
-            .and_then(|n| twips_attr(n, "w"))
-    };
-    let table_spacing = cell_spacing(tbl_pr).unwrap_or(0.0);
+    let table_spacing = cell_spacing(tbl_pr)
+        .or_else(|| style_chain().find_map(|s| s.cell_spacing))
+        .unwrap_or(0.0);
     let mut row_spacing = Vec::with_capacity(num_rows);
     let mut rows = Vec::new();
     let table_complex = style_chain()
@@ -762,9 +765,7 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                         .italic
                         .or_else(|| tbl_style.and_then(|s| s.base_italic));
 
-                    let mut has_text = false;
-                    let mut has_inline_images = false;
-                    for run in &mut runs {
+                    let table_style_text = |run: &mut Run| {
                         // A complex-script run reads the style's cs font,
                         // szCs, bCs and iCs, which it has from
                         // `ctx.cell_complex`; the Latin ones are not its.
@@ -786,6 +787,12 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                                 run.italic = true;
                             }
                         }
+                    };
+
+                    let mut has_text = false;
+                    let mut has_inline_images = false;
+                    for run in &mut runs {
+                        table_style_text(run);
                         if let Some(cc) = cond.color
                             && run.color.is_none()
                         {
@@ -810,6 +817,8 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                     } else {
                         (None, 0.0)
                     };
+                    let (floating_smartart, smartart) =
+                        (parsed.smartart.into_iter()).partition(|diagram| diagram.anchor.is_some());
                     let ppr = wml(p, "pPr");
                     let (para_style_id, para_style) = ctx.styles.paragraph_style_of(ppr);
                     let alignment = super::runs::paragraph_alignment(p, ppr, para_style)
@@ -827,7 +836,16 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                     let num_pr = ppr.and_then(|ppr| wml(ppr, "numPr"));
                     let style_num = para_style.and_then(|s| s.num_id.as_deref());
                     let style_ilvl = para_style.and_then(|s| s.num_ilvl);
-                    let mark = super::runs::paragraph_mark_run(ppr, para_style, ctx);
+                    // A list label is written in the mark's formatting: Word
+                    // numbers a 10pt table style's cells in 10pt.
+                    let mut mark = super::runs::paragraph_mark_run(ppr, para_style, ctx);
+                    let mark_size = mark.font_size;
+                    table_style_text(&mut mark);
+                    // A right-to-left paragraph's mark has its complex-script
+                    // size (`paragraph_mark_run`), not the style's Latin one.
+                    if super::paragraph::paragraph_bidi(ppr, para_style, ctx) {
+                        mark.font_size = mark_size;
+                    }
                     let numbering = parse_list_info(
                         num_pr,
                         style_num,
@@ -957,6 +975,8 @@ pub(in crate::docx) fn parse_table_node<R: Read + Seek>(
                         floating_images: parsed.floating_images,
                         textboxes: parsed.textboxes,
                         connectors: parsed.connectors,
+                        smartart,
+                        floating_smartart,
                         style_id: Some(para_style_id.to_string()),
                         contextual_spacing,
                         keep_next: super::paragraph::keep_next(ppr, para_style),
@@ -1075,6 +1095,57 @@ fn fit_cell_text(blocks: &mut [Block]) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_right_to_left_mark_keeps_its_complex_script_size_in_a_styled_table() {
+        const NS: &str =
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let document = format!(
+            r#"<w:document {NS}><w:body><w:tbl><w:tblPr><w:tblStyle w:val="T"/></w:tblPr><w:tr><w:tc><w:p><w:pPr><w:bidi/></w:pPr></w:p><w:p/></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>"#
+        );
+        let styles = format!(
+            r#"<w:styles {NS}><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/><w:szCs w:val="32"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="table" w:styleId="T"><w:rPr><w:sz w:val="20"/></w:rPr></w:style></w:styles>"#
+        );
+        let doc = crate::docx::parse_parts(&[
+            ("word/document.xml", document.as_str()),
+            ("word/styles.xml", styles.as_str()),
+        ]);
+        let Block::Table(table) = &doc.sections[0].blocks[0] else {
+            panic!("expected table")
+        };
+        let marks: Vec<_> = table
+            .all_paragraphs()
+            .map(|p| p.paragraph_mark_font_size)
+            .collect();
+        assert_eq!(marks, [Some(16.0), Some(10.0)]);
+    }
+
+    #[test]
+    fn a_list_label_takes_the_table_styles_text() {
+        const NS: &str =
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let document = format!(
+            r#"<w:document {NS}><w:body><w:tbl><w:tblPr><w:tblStyle w:val="T"/></w:tblPr><w:tr><w:tc><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Item</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>"#
+        );
+        let styles = format!(
+            r#"<w:styles {NS}><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="table" w:styleId="T"><w:rPr><w:sz w:val="20"/></w:rPr></w:style></w:styles>"#
+        );
+        let numbering = format!(
+            r#"<w:numbering {NS}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        );
+        let doc = crate::docx::parse_parts(&[
+            ("word/document.xml", document.as_str()),
+            ("word/styles.xml", styles.as_str()),
+            ("word/numbering.xml", numbering.as_str()),
+        ]);
+        let Block::Table(table) = &doc.sections[0].blocks[0] else {
+            panic!("expected table")
+        };
+        let p = table.all_paragraphs().next().unwrap();
+        assert_eq!(p.runs[0].font_size, 10.0);
+        assert_eq!(p.list_label_font_size, Some(10.0));
+        assert_eq!(p.paragraph_mark_font_size, Some(10.0));
+    }
 
     #[test]
     fn text_anchored_relative_y_spec_lifts_by_quarter_points() {

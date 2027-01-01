@@ -476,6 +476,19 @@ mod tests {
     }
 
     #[test]
+    fn a_faint_shadow_is_drawn_faint() {
+        let of = |blur: u32, alpha: u32| {
+            shadow(&format!(
+                r#"<w14:shadow w14:blurRad="{blur}" w14:dist="38100" w14:dir="2700000"><w14:srgbClr w14:val="000000"><w14:alpha w14:val="{alpha}"/></w14:srgbClr></w14:shadow>"#
+            ))
+            .color_on_paper()
+        };
+        assert_eq!(of(0, 0), [0; 3]);
+        assert_eq!(of(0, 60000), [153; 3]);
+        assert_eq!(of(50800, 60000), [204; 3]);
+    }
+
+    #[test]
     fn w14_shadow_reads_its_colour_transparency_scale_and_direction() {
         // dreher's AAAA: 20% transparent, 125%, 44.4pt up-left, anchored top-left.
         let s = shadow(

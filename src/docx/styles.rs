@@ -5,7 +5,7 @@ use std::io::{Read, Seek};
 use crate::fast_hash::FastMap;
 use crate::model::{
     Alignment, CellBorder, CellVAlign, LineSpacing, TabStop, TableAlignment, TextFill, TextGlow,
-    TextOutline, TextShadow,
+    TextOutline, TextShadow, VertAlign,
 };
 
 pub(super) use super::theme::*;
@@ -93,6 +93,7 @@ pub(super) struct StyleDefaults {
     /// italic) and letter; None for a letter that stays in the face.
     plain_complex: RefCell<FastMap<(String, bool, bool), FastMap<char, PlainComplexFace>>>,
     pub(super) position: Option<f32>,
+    pub(super) vertical_align: Option<VertAlign>,
     pub(super) bold: bool,
     pub(super) italic: bool,
     pub(super) caps: bool,
@@ -226,6 +227,7 @@ pub(super) struct RunProps {
     pub(super) num_form: Option<Option<[u8; 4]>>,
     /// `w:position`: points the run is raised (negative: lowered).
     pub(super) position: Option<f32>,
+    pub(super) vertical_align: Option<VertAlign>,
     pub(super) text_outline: Option<TextOutline>,
     pub(super) text_fill: Option<TextFill>,
     pub(super) text_shadow: Option<TextShadow>,
@@ -324,6 +326,11 @@ pub(super) fn parse_run_props(rpr: roxmltree::Node, theme: &ThemeFonts) -> RunPr
             [("lining", *b"lnum"), ("oldStyle", *b"onum")],
         ),
         position: half_points(rpr, "position"),
+        vertical_align: wml_attr(rpr, "vertAlign").map(|v| match v {
+            "superscript" => VertAlign::Superscript,
+            "subscript" => VertAlign::Subscript,
+            _ => VertAlign::Baseline,
+        }),
         text_outline: parse_text_outline(rpr, theme),
         text_fill: parse_text_fill(rpr, theme),
         text_shadow: parse_text_shadow(rpr, theme),
@@ -375,6 +382,7 @@ impl RunProps {
             num_spacing,
             num_form,
             position,
+            vertical_align,
             text_outline,
             text_fill,
             text_shadow,
@@ -461,6 +469,8 @@ pub(super) struct TableStyleDef {
     pub(super) conditionals: HashMap<String, TableConditionalFormat>,
     /// `w:tblPr/w:tblCellMar`, top/left/bottom/right, unset sides `None`.
     pub(super) cell_margins: [Option<f32>; 4],
+    /// `w:tblPr/w:tblCellSpacing`.
+    pub(super) cell_spacing: Option<f32>,
     /// `w:tblPr/w:jc`: tables in the style centre or right-align like a
     /// direct jc (issue #145's "Centered table" style).
     pub(super) jc: Option<TableAlignment>,
@@ -840,6 +850,7 @@ pub(super) fn parse_styles<R: Read + Seek>(
                 form: r.num_form.flatten(),
             };
             defaults.position = r.position;
+            defaults.vertical_align = r.vertical_align;
             defaults.bold = r.bold.unwrap_or(false);
             defaults.italic = r.italic.unwrap_or(false);
             defaults.caps = r.caps.unwrap_or(false);
@@ -919,16 +930,16 @@ pub(super) fn parse_styles<R: Read + Seek>(
             continue;
         }
 
-        // Collect style ID -> display name for all style types (used by STYLEREF)
-        if let Some(id) = style_node.attribute((WML_NS, "styleId"))
-            && let Some(name) = wml_attr(style_node, "name")
-        {
-            style_id_to_name.insert(id.to_string(), name.to_string());
-        }
-
-        let Some(style_id) = style_node.attribute((WML_NS, "styleId")) else {
+        // A style without an id goes by its name (PHPWord writes its character
+        // styles so, and Word applies them).
+        let name = wml_attr(style_node, "name");
+        let Some(style_id) = style_node.attribute((WML_NS, "styleId")).or(name) else {
             continue;
         };
+        // Style ID -> display name for all style types (used by STYLEREF)
+        if let Some(name) = name {
+            style_id_to_name.insert(style_id.to_string(), name.to_string());
+        }
 
         match style_node.attribute((WML_NS, "type")) {
             Some("paragraph") => {
@@ -1155,6 +1166,7 @@ pub(super) fn parse_styles<R: Read + Seek>(
                         base_complex,
                         conditionals,
                         cell_margins,
+                        cell_spacing: super::tables::cell_spacing(wml(style_node, "tblPr")),
                         jc: wml(style_node, "tblPr").and_then(super::tables::table_jc),
                         v_align: wml(style_node, "tcPr").and_then(super::tables::cell_v_align),
                         space_before: style_spacing.and_then(|n| twips_attr(n, "before")),
@@ -1370,6 +1382,46 @@ fn resolve_based_on(styles: &mut HashMap<String, ParagraphStyle>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_style_without_an_id_goes_by_its_name() {
+        let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:rPr><w:rStyle w:val="Kop1"/></w:rPr><w:t>Heading</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#;
+        let styles = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="character"><w:name w:val="Kop1"/><w:rPr><w:b/><w:sz w:val="28"/></w:rPr></w:style></w:styles>"#;
+        let doc = crate::docx::parse_parts(&[
+            ("word/document.xml", document),
+            ("word/styles.xml", styles),
+        ]);
+        let crate::model::Block::Paragraph(p) = &doc.sections[0].blocks[0] else {
+            panic!("expected paragraph")
+        };
+        assert_eq!((p.runs[0].font_size, p.runs[0].bold), (14.0, true));
+    }
+
+    #[test]
+    fn raised_text_comes_from_the_styles_and_defaults_too() {
+        use crate::model::VertAlign::{Baseline, Subscript, Superscript};
+        const NS: &str =
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let runs = r#"<w:r><w:t>a</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Up"/></w:rPr><w:t>b</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Up"/><w:vertAlign w:val="baseline"/></w:rPr><w:t>c</w:t></w:r>"#;
+        let document =
+            format!("<w:document {NS}><w:body><w:p>{runs}</w:p><w:sectPr/></w:body></w:document>");
+        let aligns = |defaults: &str| {
+            let styles = format!(
+                r#"<w:styles {NS}><w:docDefaults><w:rPrDefault><w:rPr>{defaults}</w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="character" w:styleId="Up"><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style></w:styles>"#
+            );
+            let doc = crate::docx::parse_parts(&[
+                ("word/document.xml", document.as_str()),
+                ("word/styles.xml", styles.as_str()),
+            ]);
+            let crate::model::Block::Paragraph(p) = &doc.sections[0].blocks[0] else {
+                panic!("expected paragraph")
+            };
+            p.runs.iter().map(|r| r.vertical_align).collect::<Vec<_>>()
+        };
+        assert_eq!(aligns(""), [Baseline, Superscript, Baseline]);
+        let lowered = aligns(r#"<w:vertAlign w:val="subscript"/>"#);
+        assert_eq!(lowered, [Subscript, Superscript, Baseline]);
+    }
 
     #[test]
     fn missing_doc_defaults_take_the_template_ones() {

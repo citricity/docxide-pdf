@@ -625,28 +625,21 @@ pub(super) fn collect_and_register_fonts(
         math_font.is_some(),
     );
 
-    for section in &doc.sections {
-        for block in &section.blocks {
-            if let Block::Paragraph(para) = block {
-                for diagram in para.smartart.iter().chain(&para.floating_smartart) {
-                    for shape in &diagram.shapes {
-                        for sa_para in &shape.paragraphs {
-                            for (i, run) in sa_para.runs.iter().enumerate() {
-                                if let Some(ref name) = run.font_name {
-                                    let key =
-                                        crate::fonts::font_key_for(name, run.bold, run.italic);
-                                    let chars = used_chars_per_font.entry(key).or_default();
-                                    chars.extend(run.text.chars());
-                                    if i == 0
-                                        && let Some(ref b) = sa_para.bullet
-                                    {
-                                        chars.extend(b.chars());
-                                        chars.insert(' ');
-                                    }
-                                }
-                            }
-                        }
-                    }
+    let diagram_paras = (all_paras.iter())
+        .flat_map(|para| para.smartart.iter().chain(&para.floating_smartart))
+        .flat_map(|diagram| &diagram.shapes)
+        .flat_map(|shape| &shape.paragraphs);
+    for sa_para in diagram_paras {
+        for (i, run) in sa_para.runs.iter().enumerate() {
+            if let Some(ref name) = run.font_name {
+                let key = crate::fonts::font_key_for(name, run.bold, run.italic);
+                let chars = used_chars_per_font.entry(key).or_default();
+                chars.extend(run.text.chars());
+                if i == 0
+                    && let Some(ref b) = sa_para.bullet
+                {
+                    chars.extend(b.chars());
+                    chars.insert(' ');
                 }
             }
         }

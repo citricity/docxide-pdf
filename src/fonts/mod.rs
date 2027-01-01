@@ -4,6 +4,7 @@ mod discovery;
 mod embed;
 mod encoding;
 mod hinted_widths;
+mod office_metrics;
 pub(crate) mod memory;
 pub(crate) mod missing;
 mod resolve;

@@ -290,6 +290,7 @@ struct ParagraphRunDefaults {
     ligatures_allowed: bool,
     latinless_fonts: std::sync::Arc<HashMap<String, String>>,
     position: Option<f32>,
+    vertical_align: Option<VertAlign>,
     east_asia_font: Option<String>,
     east_asia_slot: Option<String>,
     cs_font: Option<String>,
@@ -395,6 +396,9 @@ impl ParagraphRunDefaults {
             ligatures_allowed: defaults.ligatures_allowed,
             latinless_fonts: defaults.latinless_fonts.clone(),
             position: run.and_then(|r| r.position).or(defaults.position),
+            vertical_align: run
+                .and_then(|r| r.vertical_align)
+                .or(defaults.vertical_align),
             east_asia_font: style_or_clone(|r| r.east_asia_font.as_ref(), &defaults.east_asia_font),
             east_asia_slot: style_or_clone(|r| r.east_asia_slot.as_ref(), &defaults.east_asia_slot),
             cs_font: run
@@ -594,14 +598,11 @@ impl ParagraphRunDefaults {
                 .underline_color
                 .or_else(|| char_style.and_then(|c| c.underline_color))
                 .or(self.underline_color),
-            vertical_align: rpr
-                .and_then(|n| wml_attr(n, "vertAlign"))
-                .map(|v| match v {
-                    "superscript" => VertAlign::Superscript,
-                    "subscript" => VertAlign::Subscript,
-                    _ => VertAlign::Baseline,
-                })
-                .unwrap_or(VertAlign::Baseline),
+            vertical_align: own
+                .vertical_align
+                .or_else(|| char_style.and_then(|cs| cs.vertical_align))
+                .or(self.vertical_align)
+                .unwrap_or_default(),
             highlight: own
                 .highlight
                 .or_else(|| char_style.and_then(|cs| cs.highlight)),

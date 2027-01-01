@@ -1522,6 +1522,12 @@ fn parse_zip<R: Read + std::io::Seek>(
             && root
                 .descendants()
                 .any(|n| n.has_tag_name((WML_NS, "cellDel"))),
+        // Word writes a theme colour's own value beside it.
+        page_color: wml(root, "background")
+            .filter(|_| settings.display_background)
+            .and_then(|n| n.attribute((WML_NS, "color")))
+            .and_then(parse_hex_color)
+            .filter(|&color| color != [255; 3]),
         font_table,
         picture_bullets: numbering.used_picture_bullets(),
         even_and_odd_headers: settings.even_and_odd_headers,
@@ -1590,6 +1596,57 @@ fn is_cjk_face(name: &str, font_table: &crate::model::FontTable) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_page_colour_counts_only_where_the_settings_show_it() {
+        const NS: &str =
+            r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let color = |color: &str, setting: &str| {
+            let document = format!(
+                r#"<w:document {NS}><w:background w:color="{color}"/><w:body><w:p/><w:sectPr/></w:body></w:document>"#
+            );
+            let settings = format!("<w:settings {NS}>{setting}</w:settings>");
+            super::parse_parts(&[
+                ("word/document.xml", document.as_str()),
+                ("word/settings.xml", settings.as_str()),
+            ])
+            .page_color
+        };
+        let shown = "<w:displayBackgroundShape/>";
+        assert_eq!(color("E2EFD9", shown), Some([0xE2, 0xEF, 0xD9]));
+        assert_eq!(color("E2EFD9", ""), None);
+        assert_eq!(color("FFFFFF", shown), None);
+    }
+
+    #[test]
+    fn a_dark_page_turns_automatic_text_white_and_is_a_shadows_paper() {
+        const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml""#;
+        let document = format!(
+            r#"<w:document {NS}><w:background w:color="17365D"/><w:body><w:p><w:r><w:t>auto</w:t></w:r><w:r><w:rPr><w:color w:val="FF0000"/><w14:shadow w14:blurRad="0" w14:dist="12700" w14:dir="0"><w14:srgbClr w14:val="000000"><w14:alpha w14:val="60000"/></w14:srgbClr></w14:shadow></w:rPr><w:t>red</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:tcPr><w:shd w:val="clear" w:fill="FFFFFF"/></w:tcPr><w:p><w:r><w:t>white cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>"#
+        );
+        let doc = super::parse_parts(&[
+            ("word/document.xml", document.as_str()),
+            (
+                "word/settings.xml",
+                &format!("<w:settings {NS}><w:displayBackgroundShape/></w:settings>"),
+            ),
+        ]);
+        let [
+            crate::model::Block::Paragraph(p),
+            crate::model::Block::Table(table),
+            ..,
+        ] = doc.sections[0].blocks.as_slice()
+        else {
+            panic!("expected a paragraph and a table")
+        };
+        assert_eq!(p.runs[0].color, Some([255; 3]));
+        assert_eq!(p.runs[1].color, Some([255, 0, 0]));
+        let shadow = p.runs[1].text_shadow.as_ref().unwrap();
+        // 40% black over the page's navy: darker than it, not a pale gray.
+        assert_eq!(shadow.color_on_paper(), [14, 32, 56]);
+        let cell = table.all_paragraphs().next().unwrap();
+        assert_ne!(cell.runs[0].color, Some([255; 3]));
+    }
+
     #[test]
     fn floating_table_anchor_drops_auto_space_before_only() {
         use crate::model::Block;
